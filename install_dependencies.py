@@ -106,7 +106,13 @@ def main() -> None:
     # Install PyTorch first so dependency resolution cannot select a CUDA build
     # in CPU mode. The shared constraint also applies to every later pip call.
     if mode == "cpu":
-        pip_install("torch==2.11.0+cpu", ["--index-url", "https://download.pytorch.org/whl/cpu"])
+        # PyPI is added as an extra index so transitive deps of torch (e.g. filelock)
+        # that aren't mirrored in the PyTorch CPU index can still resolve. Torch itself
+        # still comes from the CPU index so a CUDA build can't be selected.
+        pip_install("torch==2.11.0+cpu", [
+            "--index-url", "https://download.pytorch.org/whl/cpu",
+            "--extra-index-url", "https://pypi.org/simple",
+        ])
     else:
         pip_install("torch==2.11.0")
 
