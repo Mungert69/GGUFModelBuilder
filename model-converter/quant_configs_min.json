@@ -1,6 +1,4 @@
 [
-    {"name": "f16_q8_0", "type": "Q8_0", "embed_type": "F16", "output_type": "F16", "use_imatrix": false, "use_pure": false},
-    {"name": "bf16_q8_0", "type": "Q8_0", "embed_type": "BF16", "output_type": "BF16", "use_imatrix": false, "use_pure": false},
     {"name": "q1_0", "type": "Q1_0", "embed_type": null, "output_type": null, "use_imatrix": true, "use_pure": false},
     {"name": "q2_k_m", "type": "Q2_K", "embed_type": "Q5_K", "output_type": "Q5_K", "use_imatrix": true, "use_pure": false},
     {"name": "q2_k_s", "type": "Q2_K_S", "embed_type": "Q4_K", "output_type": "Q4_K", "use_imatrix": true, "use_pure": false},
