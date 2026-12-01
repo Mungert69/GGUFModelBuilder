@@ -712,7 +712,7 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
         # Use the configured low-bit presets directly. Normal model-size filtering
         # estimates per-expert size, which is not the budget used by this mode.
         filtered_configs = [
-            (f"{suffix}-moe-mixed", quant_type, output_type, embed_type, True, use_pure)
+            (suffix, quant_type, output_type, embed_type, True, use_pure)
             for suffix, quant_type, output_type, embed_type, _, use_pure in QUANT_CONFIGS
             if is_low_bit_preset(quant_type)
         ]
@@ -740,7 +740,9 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
     print(f"🏗 Selected {len(filtered_configs)} quantizations for {base_name}")
 
     # Progress tracking: determine where to resume
-    quant_names = [cfg[0] for cfg in filtered_configs]
+    # Keep resume markers separate even though both modes publish the same paths.
+    # Old mixed markers refer to suffixed files and must be rebuilt too.
+    quant_names = [f"{quant_mode}:{cfg[0]}" if mixed_mode else cfg[0] for cfg in filtered_configs]
     start_idx = 0
     # Ignore "imatrix" as a valid resume_quant
     if resume_quant == "imatrix":
@@ -826,8 +828,8 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                     print(f"Failed to upload {output_file}. Keeping local file.")
 
             # Update quant progress in Redis after each successful quant
-            catalog.set_quant_progress(f"{company_name}/{base_name}", suffix)
-            print(f"[DEBUG] Set quant progress: model_id={company_name}/{base_name}, quant={suffix}")
+            catalog.set_quant_progress(f"{company_name}/{base_name}", quant_names[idx])
+            print(f"[DEBUG] Set quant progress: model_id={company_name}/{base_name}, quant={quant_names[idx]}")
 
             # Update quantizations field in the model catalog
             model_id = f"{company_name}/{base_name}"
@@ -891,7 +893,7 @@ def main():
     parser.add_argument("--is_moe", action="store_true", help="The model is a MOE model")
     parser.add_argument("--quant-mode", choices=("normal", "moe-mixed"), default="normal",
                         help="Set the low-bit tensor precision policy")
-    parser.add_argument("--resume_quant", type=str, default=None, help="Resume quantization from this quant name (inclusive)")
+    parser.add_argument("--resume_quant", type=str, default=None, help="Resume after this completed quant (use moe-mixed:<name> for mixed mode)")
     parser.add_argument("--force-new-imatrix", action="store_true", help="Generate a new imatrix locally instead of using a cached or downloaded one")
     parser.add_argument("--threads", type=int, default=None, help="Number of threads to use (default: half of CPU cores)")
 

@@ -6,7 +6,7 @@
             "force_type": "NVFP4"
         },
         {
-            "base_type": ["IQ1_M", "IQ1_S", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_M", "IQ3_S", "IQ3_XS", "IQ3_XXS", "IQ4_NL", "IQ4_XS", "NVFP4", "Q1_0", "Q2_K", "Q2_K_M", "Q2_K_S", "Q3_K", "Q3_K_M", "Q3_K_S", "Q4_0", "Q4_1", "Q4_K", "Q4_K_M", "Q4_K_S", "Q5_0", "Q5_1", "Q5_K", "Q5_K_M", "Q5_K_S", "Q6_K", "Q6_K_M", "Q6_K_S", "Q8_0", "TQ1_0", "TQ2_0"],
+            "base_type": ["IQ1_M", "IQ1_S", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_M", "IQ3_S", "IQ3_XS", "IQ3_XXS", "IQ4_NL", "IQ4_XS", "NVFP4", "Q1_0", "Q2_0", "Q2_K", "Q2_K_M", "Q2_K_S", "Q3_K", "Q3_K_L", "Q3_K_M", "Q3_K_S", "Q4_0", "Q4_1", "Q4_K", "Q4_K_M", "Q4_K_S", "Q5_0", "Q5_1", "Q5_K", "Q5_K_M", "Q5_K_S", "Q6_K", "Q6_K_M", "Q6_K_S", "Q8_0", "TQ1_0", "TQ2_0"],
             "layer_name": ["*ssm_x", "*ssm_dt", "*ssm_f_a", "*ssm_f_b", "*ssm_g_a", "*ssm_g_b", "*ffn_gate_inp_shexp"],
             "force_type": "Q8_0"
         },

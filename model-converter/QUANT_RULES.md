@@ -13,8 +13,9 @@ For an existing floating-point GGUF input, use
 `python make_files.py owner/model --is_moe --quant-mode moe-mixed`.
 
 The mode builds the low-bit presets available in `quant_configs.json` with an
-importance matrix and adds `-moe-mixed` to their filenames. The default
-`normal` mode uses the existing quantization rules and preset selection.
+importance matrix. It uses the same filenames and Hugging Face paths as
+`normal` mode, so a successful upload replaces an existing file at that path.
+The default `normal` mode uses the existing quantization rules and preset selection.
 
 [The MoE rule set](quant_rules_moe_mixed.json) assigns routed expert types by
 preset and row width. Main attention starts at Q5_K, attention gates at Q6_K,
