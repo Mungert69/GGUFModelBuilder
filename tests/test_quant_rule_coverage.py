@@ -263,6 +263,41 @@ class QuantRuleCoverageTests(unittest.TestCase):
         self.assertEqual(kind(3, 'attn_qkv'), 'Q5_K')
         self.assertEqual(kind(3, 'ssm_out'), 'Q8_0')
 
+    def test_q1_and_ternary_presets_use_compatible_interior_experts_and_protect_attention(self):
+        policy = load_policy()
+        gate_widths = {3: 1152, 5: 64}
+        shapes = {
+            f'blk.{block}.{role}': shape
+            for block in range(24)
+            for role, shape in (('ffn_gate_up_exps', (gate_widths.get(block, 2304), 2304, 128)),
+                                ('ffn_down_exps', (1152, 2304, 128)),
+                                ('attn_q', (2304, 3072)))
+        }
+        policy['get_current_quant_types'] = lambda _: (dict.fromkeys(shapes, 'BF16'), 23, shapes)
+        rules = str(SCRIPTS / 'quant_rules.json')
+        for preset, incompatible in (('Q1_0', {5}), ('TQ1_0', {3, 5}), ('TQ2_0', {3, 5})):
+            with self.subTest(preset=preset):
+                native = {name + '.weight': preset.lower() for name in shapes}
+                args = policy['process_quantization'](
+                    'unused', rules, preset, True, quant_mode='moe-mixed', native_types=native,
+                )
+                selected = dict(arg.rsplit('=', 1) for arg in shlex.split(args)[1::2])
+
+                def kind(block, role):
+                    return selected[rf'^blk\.{block}\.{role}(?:\.weight)?$']
+
+                self.assertEqual(
+                    [block for block in range(24) if kind(block, 'ffn_gate_up_exps') == preset],
+                    sorted(set(range(3, 21)) - incompatible),
+                )
+                for block in incompatible:
+                    self.assertEqual(kind(block, 'ffn_gate_up_exps'), 'Q2_0')
+                self.assertEqual(kind(0, 'ffn_down_exps'), 'IQ4_NL')
+                self.assertEqual(kind(10, 'ffn_down_exps'), 'Q2_0')
+                self.assertEqual(kind(0, 'attn_q'), 'Q6_K')
+                self.assertEqual(kind(10, 'attn_q'), 'Q5_K')
+                self.assertEqual(kind(23, 'attn_q'), 'Q6_K')
+
     def test_native_moe_preserves_aligned_experts_and_only_requantizes_scaled_inkling(self):
         policy = load_policy()
         weight_shapes = {

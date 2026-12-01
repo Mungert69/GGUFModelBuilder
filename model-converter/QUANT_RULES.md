@@ -31,6 +31,9 @@ goes to the earliest eligible interior blocks. Edge blocks use IQ4_NL down
 weights and a higher gate/up type. This allocation is a rule of thumb based
 on model layout and block order.
 
+For Q1_0, TQ1_0, and TQ2_0, every compatible interior routed gate/up weight
+uses the preset type. Edge blocks use the preset family's gate/up rules.
+
 By default the mode expects floating-point routed expert weights without separate
 scale tensors. To import a model with native packed experts, use
 `python model_converter.py --single owner/model --quant-mode moe-mixed --native-source`.

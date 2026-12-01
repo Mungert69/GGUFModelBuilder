@@ -376,6 +376,7 @@ def protective_bump_exceeds_native(suggested: str, native: str) -> bool:
         'Q4_0': 4.5, 'Q4_1': 5, 'Q4_K': 4.5,
         'Q5_0': 5.5, 'Q5_1': 6, 'Q5_K': 5.5,
         'Q6_K': 6.5625, 'Q8_0': 8.5, 'Q8_1': 9,
+        'TQ1_0': 1.6875, 'TQ2_0': 2.0625,
         'NVFP4': 4.5, 'MXFP4': 4.25, 'F8_E4M3': 8, 'MXFP8': 8.25,
         'F16': 16, 'BF16': 16, 'F32': 32,
     }
@@ -439,6 +440,21 @@ def moe_mixed_fused_choices(routed_weights, weight_shapes, routed_types, block_s
         for name in down_by_layer[layer]:
             choices[name] = ["Q2_0"] if layer in low_layers else ["IQ4_NL"]
     return choices
+
+
+def moe_mixed_gate_up_preset_choices(routed_weights, weight_shapes, mixed_rules, mixed_config,
+                                     target_type, max_layer_order):
+    if target_type not in mixed_config.get("gate_up_presets", []):
+        return {}
+
+    block_size = mixed_config["block_sizes"][target_type]
+    return {
+        name: [target_type]
+        for name in routed_weights
+        if mixed_rules[name.split(".", 2)[2]]["routed_role"] == "gate_up"
+        and weight_shapes[name][0] % block_size == 0
+        and not is_moe_mixed_edge(extract_layer_order(name), max_layer_order)
+    }
 
 
 def moe_mixed_tensor_type(rule, shape, source_type, routed_types, block_sizes, native_type,
@@ -532,9 +548,12 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
             packed_experts.add(name)
         if native_source and not packed_experts:
             raise ValueError("--native-source requires at least one packed routed expert weight")
-        fused_choices = moe_mixed_fused_choices(
+        routed_choices = moe_mixed_fused_choices(
             routed_weights, weight_shapes, routed_types, mixed_config["block_sizes"], max_layer_order
         )
+        routed_choices.update(moe_mixed_gate_up_preset_choices(
+            routed_weights, weight_shapes, mixed_rules, mixed_config, target_type, max_layer_order
+        ))
     
     # Track suggestions
     quant_suggestions = []
@@ -547,7 +566,7 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
             order = extract_layer_order(name)
             choice = moe_mixed_tensor_type(
                 mixed_rules[role], weight_shapes[name], "BF16", routed_types, mixed_config["block_sizes"], None,
-                routed_candidates=fused_choices.get(name), edge=is_moe_mixed_edge(order, max_layer_order),
+                routed_candidates=routed_choices.get(name), edge=is_moe_mixed_edge(order, max_layer_order),
             )
             # The Inkling graph consumes companion scales independently of the expert weight type.
             has_scale = name + ".scale" in current_quants or name + ".input_scale" in current_quants
@@ -604,11 +623,11 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
                 block_sizes = mixed_config["block_sizes"]
                 mixed_type = moe_mixed_tensor_type(
                     rule, shape, policy_type, routed_types, block_sizes, (native_types or {}).get(name + ".weight"),
-                    routed_candidates=fused_choices.get(name), edge=edge,
+                    routed_candidates=routed_choices.get(name), edge=edge,
                 )
                 normal_block = block_sizes.get(suggested_quant)
                 keep_normal_edge = (
-                    mixed_type and edge and name not in fused_choices and bump_applied
+                    mixed_type and edge and name not in routed_choices and bump_applied
                     and reason.startswith("Bumped from ") and normal_block and shape[0] % normal_block == 0
                     and protective_bump_exceeds_native(suggested_quant, mixed_type)
                 )
