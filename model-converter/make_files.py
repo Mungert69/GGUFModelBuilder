@@ -53,7 +53,7 @@ import subprocess
 import argparse
 import urllib.request
 from update_readme import update_readme  # Importing the update_readme function
-from tensor_list_builder import process_quantization
+from tensor_list_builder import is_low_bit_preset, process_quantization
 import shutil
 from huggingface_hub import HfApi, login
 from dotenv import load_dotenv
@@ -592,7 +592,8 @@ def needs_compatibility_check(quant_type, tensor_type, embed_type):
             embed_type in ["Q5_K", "Q6_K"])
 
 def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None, embed_type=None, 
-                        use_imatrix=None, use_pure=False, allow_requantize=False, is_moe=False, precision_override=None):
+                        use_imatrix=None, use_pure=False, allow_requantize=False, is_moe=False, precision_override=None,
+                        quant_mode="normal"):
     """Perform quantization with automatic fallback for Q5_K/Q6_K tensor/embed types"""
     temp_output = f"{output_path}.tmp"
     tensor_args = process_quantization(
@@ -600,7 +601,8 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
         quant_rules_file=quant_rules_path,
         target_type=quant_type,
         is_moe=is_moe,
-        precision_override=precision_override
+        precision_override=precision_override,
+        quant_mode=quant_mode,
     )
     print(f"is_moe is {is_moe} using tensor args : {tensor_args}")
 
@@ -641,7 +643,7 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
             effective_tensor_args = process_quantization(
                 gguf_file=model_path, quant_rules_file=quant_rules_path,
                 target_type=quant_type, is_moe=is_moe,
-                precision_override=precision_override, native_types=native_types)
+                precision_override=precision_override, native_types=native_types, quant_mode=quant_mode)
         command.extend(shlex.split(effective_tensor_args))
         command.extend([model_path, temp_output, cli_quant_type])
         command.append(str(threads))
@@ -696,12 +698,26 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
         pass
     return False
 
-def quantize_model(input_model, company_name, base_name, allow_requantize=False, is_moe=False, resume_quant=None, force_new_imatrix=False):
+def quantize_model(input_model, company_name, base_name, allow_requantize=False, is_moe=False, resume_quant=None, force_new_imatrix=False, quant_mode="normal"):
     """Quantize the model and upload files following HF standards, with progress tracking."""
     # Setup paths and directories
     input_dir = os.path.dirname(input_model)
     output_dir = input_dir
     bf16_model_file = os.path.join(input_dir, f"{base_name}-bf16.gguf")
+    model_id = f"{company_name}/{base_name}" if company_name else base_name
+    mixed_mode = quant_mode == "moe-mixed"
+    if mixed_mode:
+        if not is_moe:
+            raise ValueError("MoE mixed precision requires a Mixture of Experts model")
+        # Use the configured low-bit presets directly. Normal model-size filtering
+        # estimates per-expert size, which is not the budget used by this mode.
+        filtered_configs = [
+            (f"{suffix}-moe-mixed", quant_type, output_type, embed_type, True, use_pure)
+            for suffix, quant_type, output_type, embed_type, _, use_pure in QUANT_CONFIGS
+            if is_low_bit_preset(quant_type)
+        ]
+        if not filtered_configs:
+            raise ValueError("MoE mixed precision requires a low-bit preset in quant_configs.json")
     # On a resumed conversion, retain the last completed quant while ensuring the
     # imatrix exists. Otherwise a stop during imatrix recovery would replace useful
     # resume state with the sentinel value "imatrix".
@@ -719,9 +735,8 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
 
     os.makedirs(output_dir, exist_ok=True)
 
-    # Get filtered quantization configs
-    model_id = f"{company_name}/{base_name}" if company_name else base_name
-    filtered_configs = filter_quant_configs(base_name, QUANT_CONFIGS, model_id=model_id)
+    if not mixed_mode:
+        filtered_configs = filter_quant_configs(base_name, QUANT_CONFIGS, model_id=model_id)
     print(f"🏗 Selected {len(filtered_configs)} quantizations for {base_name}")
 
     # Progress tracking: determine where to resume
@@ -769,10 +784,13 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                 use_pure=use_pure,
                 allow_requantize=allow_requantize,
                 is_moe=is_moe,
-                precision_override=precision_override
+                precision_override=precision_override,
+                quant_mode=quant_mode,
             )
 
             if not success:
+                if mixed_mode:
+                    raise RuntimeError(f"Quantization failed for {suffix}")
                 print(f"[DEBUG] Quantization failed for {suffix}")
                 continue
 
@@ -787,6 +805,8 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                 if create_repo_if_not_exists(repo_id, api_token):
                     repo_created = True
                 else:
+                    if mixed_mode:
+                        raise RuntimeError(f"Failed to create {repo_id}")
                     print("Failed to create repository. Aborting further uploads.")
                     break
 
@@ -801,6 +821,8 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                     except Exception as e:
                         print(f"Warning: Could not delete {output_file}: {e}")
                 else:
+                    if mixed_mode:
+                        raise RuntimeError(f"Failed to upload {output_file}. The local file was kept.")
                     print(f"Failed to upload {output_file}. Keeping local file.")
 
             # Update quant progress in Redis after each successful quant
@@ -828,6 +850,8 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                 model_entry["error_log"] = error_log
                 # Persist to Redis
                 catalog.update_model_field(model_id, "error_log", error_log)
+            if mixed_mode:
+                raise
             continue
 
     # Upload imatrix file if repository was created
@@ -865,6 +889,8 @@ def main():
     parser.add_argument("model_id", help="Full Hugging Face model ID (e.g., 'company/model')")
     parser.add_argument("--allow-requantize", action="store_true", help="Allow requantization of already quantized models")
     parser.add_argument("--is_moe", action="store_true", help="The model is a MOE model")
+    parser.add_argument("--quant-mode", choices=("normal", "moe-mixed"), default="normal",
+                        help="Set the low-bit tensor precision policy")
     parser.add_argument("--resume_quant", type=str, default=None, help="Resume quantization from this quant name (inclusive)")
     parser.add_argument("--force-new-imatrix", action="store_true", help="Generate a new imatrix locally instead of using a cached or downloaded one")
     parser.add_argument("--threads", type=int, default=None, help="Number of threads to use (default: half of CPU cores)")
@@ -891,7 +917,8 @@ def main():
         allow_requantize,
         args.is_moe,
         args.resume_quant,
-        args.force_new_imatrix
+        args.force_new_imatrix,
+        quant_mode=args.quant_mode,
     )
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import shlex
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 # Supported ladders (only ggml-supported canonical types)
@@ -92,42 +93,31 @@ def extract_layer_order(name: str) -> int:
     return int(match.group(1)) if match else -1
 
 def get_current_quant_types(gguf_file: str) -> tuple:
-    """
-    Get quantization types and find max layer order
-    
-    Returns:
-        tuple: (quant_types dict, max_layer_order)
-    """
+    """Read source tensor types, max layer order, and weight shapes."""
     script_path = Path(__file__).parent / "get_gguf_tensor_info.py"
-    output_file = Path("/tmp/gguf_quant_info.txt")  # Explicit path
-    
+    quant_types = {}
+    weight_shapes = {}
+    max_layer_order = -1
     try:
-        # Run script with explicit paths
-        subprocess.run(
-            [sys.executable, str(script_path), 
-            str(Path(gguf_file).expanduser().resolve()),  # Handle ~ paths
-            "-o", str(output_file)],
-            check=True,
-            timeout=GGUF_TENSOR_INFO_TIMEOUT
-        )
-        
-        # Read from explicit path
-        quant_types = {}
-        max_layer_order = -1
-        
-        with open(output_file, "r") as f:
-            for line in f:
-                name, quant = line.strip().split("=")
-                quant_types[name] = quant
-                
-                # Find max layer order
-                layer_order = extract_layer_order(name)
-                max_layer_order = max(max_layer_order, layer_order)
-                
-        return quant_types, max_layer_order
-        
+        with TemporaryDirectory() as directory:
+            output_file = Path(directory) / "tensor-info.txt"
+            subprocess.run(
+                [sys.executable, str(script_path), str(Path(gguf_file).expanduser().resolve()),
+                 "--include-weight-shapes", "-o", str(output_file)],
+                check=True,
+                timeout=GGUF_TENSOR_INFO_TIMEOUT,
+            )
+            with output_file.open() as f:
+                for line in f:
+                    entry, _, shape = line.rstrip("\n").partition("\t")
+                    name, quant = entry.split("=", 1)
+                    quant_types[name] = quant
+                    if shape:
+                        weight_shapes[name] = tuple(map(int, shape.split(",")))
+                    max_layer_order = max(max_layer_order, extract_layer_order(name))
+        return quant_types, max_layer_order, weight_shapes
     except Exception as e:
-        print(f"Error: Failed to read quantization info. File location: {output_file}")
+        print(f"Error: Failed to read quantization info for {gguf_file}")
         print(f"Details: {str(e)}")
         sys.exit(1)
 
@@ -392,7 +382,86 @@ def protective_bump_exceeds_native(suggested: str, native: str) -> bool:
     return suggested in bits and native in bits and bits[suggested] > bits[native]
 
 
-def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str, is_moe: bool = False, precision_override: str = None, native_types: dict = None):
+def is_low_bit_preset(target_type):
+    return target_type.startswith(("IQ1_", "IQ2_", "IQ3_", "Q1_", "Q2_", "Q3_", "TQ1_", "TQ2_"))
+
+
+def should_preserve_small_attention(name, shape, source_type, target_type, quant_rules):
+    """Protect small floating-point attention weights outside named rules."""
+    if not (
+        is_low_bit_preset(target_type)
+        and source_type in {"F16", "BF16", "F32"}
+        and re.fullmatch(r"blk\.\d+\.attn_[a-z0-9_]+", name)
+        and len(shape) == 2
+        and 0 < shape[0] * shape[1] < 1_000_000
+    ):
+        return False
+
+    for rule in quant_rules:
+        patterns = rule.get("layer_name", [])
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        if any(is_layer_match(name, pattern) for pattern in patterns):
+            return False
+    return True
+
+
+def is_moe_mixed_edge(layer_order, max_layer_order):
+    return layer_order >= 0 and (
+        layer_order * 10 <= max_layer_order or layer_order * 10 >= max_layer_order * 9
+    )
+
+
+def moe_mixed_fused_choices(routed_weights, weight_shapes, routed_types, block_sizes, max_layer_order):
+    profile = routed_types.get("fused_narrow")
+    if not profile:
+        return {}
+
+    down_by_layer = {}
+    for name in routed_weights:
+        block, _, role = name.rpartition(".")
+        fused = weight_shapes.get(block + ".ffn_gate_up_exps", ())
+        if role not in {"ffn_down_exps", "ffn_down_chexps"} or len(fused) != 3:
+            continue
+        width = weight_shapes[name][0]
+        if width % block_sizes["Q2_0"] == 0 and width % block_sizes["Q2_K"] != 0:
+            down_by_layer.setdefault(extract_layer_order(name), []).append(name)
+
+    layers = sorted(down_by_layer)
+    low_count = int(len(layers) * profile["down_low_fraction"] + 0.5)
+    interior = [layer for layer in layers if not is_moe_mixed_edge(layer, max_layer_order)]
+    low_layers = set(interior[:low_count])
+    choices = {}
+    for layer in layers:
+        edge = is_moe_mixed_edge(layer, max_layer_order)
+        choices[f"blk.{layer}.ffn_gate_up_exps"] = profile["edge_gate_up"] if edge else profile["gate_up"]
+        for name in down_by_layer[layer]:
+            choices[name] = ["Q2_0"] if layer in low_layers else ["IQ4_NL"]
+    return choices
+
+
+def moe_mixed_tensor_type(rule, shape, source_type, routed_types, block_sizes, native_type,
+                          routed_candidates=None, edge=False):
+    if len(shape) != rule["rank"] or source_type not in {"F16", "BF16", "F32"}:
+        return None
+    if rule.get("preserve"):
+        return source_type
+
+    floor = rule.get("floor")
+    if edge:
+        floor = rule.get("edge_floor", floor)
+    candidates = floor or routed_candidates or routed_types[rule["routed_role"]]
+    compatible = next((kind for kind in candidates if shape[0] % block_sizes[kind] == 0), None)
+    if edge and not routed_candidates:
+        edge_type = rule.get("edge_types", {}).get(compatible)
+        if edge_type and shape[0] % block_sizes[edge_type] == 0:
+            compatible = edge_type
+    if compatible and floor and native_type and not protective_bump_exceeds_native(compatible, native_type):
+        return None
+    return compatible
+
+
+def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str, is_moe: bool = False, precision_override: str = None, native_types: dict = None, quant_mode: str = "normal"):
     """
     Process quantization for a model based on JSON rules
     
@@ -407,12 +476,39 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
         quant_rules = json.load(f).get('rules', [])
     
     # Get current quantization types and max layer order
-    current_quants, max_layer_order = get_current_quant_types(gguf_file)
+    current_quants, max_layer_order, weight_shapes = get_current_quant_types(gguf_file)
 
     # Native llama-quantize mixing types manage tensor selection internally.
     # We must not emit extra --tensor-type overrides for them.
     if uses_native_llama_tensor_mixing(target_type):
         return ""
+
+    mixed_rules = {}
+    if quant_mode == "moe-mixed" and is_low_bit_preset(target_type):
+        if not is_moe:
+            raise ValueError("MoE mixed precision requires a Mixture of Experts model")
+        with Path(__file__).with_name("quant_rules_moe_mixed.json").open() as f:
+            mixed_config = json.load(f)
+        routed_types = next(
+            profile for profile in mixed_config["routed_types"]
+            if target_type.startswith(tuple(profile["preset_prefixes"]))
+        )
+        mixed_rules = {
+            layer: rule for rule in mixed_config["rules"] for layer in rule["layer_name"]
+        }
+        routed_weights = [
+            name for name, shape in weight_shapes.items()
+            if len(shape) == 3 and re.fullmatch(r"blk\.\d+\..+", name)
+            and "routed_role" in mixed_rules.get(name.split(".", 2)[2], {})
+        ]
+        if not routed_weights:
+            raise ValueError("MoE mixed precision requires recognized 3D routed expert weights")
+        if any(current_quants[name].split(" (", 1)[0] not in {"F16", "BF16", "F32"}
+               or name + ".scale" in current_quants for name in routed_weights):
+            raise ValueError("MoE mixed precision requires floating-point routed experts with no separate scales")
+        fused_choices = moe_mixed_fused_choices(
+            routed_weights, weight_shapes, routed_types, mixed_config["block_sizes"], max_layer_order
+        )
     
     # Track suggestions
     quant_suggestions = []
@@ -450,6 +546,27 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
                 raise ValueError(f'Native quantization plan missing tensor: {name}')
             if not protective_bump_exceeds_native(suggested_quant, native):
                 suggested_quant, reason, bump_applied = native, 'Preserving native precision floor', False
+        source_type = current_quant.split(" (", 1)[0]
+        if mixed_rules:
+            layer = re.fullmatch(r"blk\.\d+\.(.+)", name)
+            rule = mixed_rules.get(layer[1]) if layer else None
+            if rule:
+                edge = is_moe_mixed_edge(layer_order, max_layer_order)
+                shape = weight_shapes.get(name, ())
+                block_sizes = mixed_config["block_sizes"]
+                mixed_type = moe_mixed_tensor_type(
+                    rule, shape, source_type, routed_types, block_sizes, (native_types or {}).get(name + ".weight"),
+                    routed_candidates=fused_choices.get(name), edge=edge,
+                )
+                normal_block = block_sizes.get(suggested_quant)
+                keep_normal_edge = (
+                    mixed_type and edge and name not in fused_choices and bump_applied
+                    and reason.startswith("Bumped from ") and normal_block and shape[0] % normal_block == 0
+                    and protective_bump_exceeds_native(suggested_quant, mixed_type)
+                )
+                if mixed_type and not keep_normal_edge:
+                    suggested_quant, reason, bump_applied = mixed_type, "MoE mixed precision", True
+
         # Apply override_types rules if precision_override is set
         suggested_quant, reason, bump_applied = apply_precision_override_rule(
             name, suggested_quant, reason, bump_applied, quant_rules, precision_override,
@@ -458,9 +575,13 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
 
 
         
-        # Only add suggestion if it's different from current
         if bump_applied:
             quant_suggestions.append((name, suggested_quant, reason))
+        else:
+            if should_preserve_small_attention(
+                name, weight_shapes.get(name, ()), source_type, target_type, quant_rules
+            ):
+                quant_suggestions.append((name, source_type, "Preserve small attention weight"))
     # Sort by layer number before printing
     def layer_sort_key(item):
         return extract_layer_order(item[0])
@@ -494,6 +615,8 @@ def main():
     parser.add_argument("target_type", help="Target quantization type")
     parser.add_argument("--moe", action="store_true", 
                         help="Indicate if this is a Mixture of Experts model")
+    parser.add_argument("--quant-mode", choices=("normal", "moe-mixed"), default="normal",
+                        help="Set the low-bit tensor precision policy")
     
     args = parser.parse_args()
     
@@ -501,7 +624,8 @@ def main():
         gguf_file=args.gguf_file,
         quant_rules_file=args.quant_rules,
         target_type=args.target_type,
-        is_moe=args.moe
+        is_moe=args.moe,
+        quant_mode=args.quant_mode
     )
     print(tensor_args)
 

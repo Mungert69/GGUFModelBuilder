@@ -19,6 +19,7 @@ def main():
     parser = argparse.ArgumentParser(description="Get GGUF tensor quantization types")
     parser.add_argument("gguf_file", help="Input GGUF file")
     parser.add_argument("-o", "--output", required=True, help="Output file path")
+    parser.add_argument("--include-weight-shapes", action="store_true", help="Include weight dimensions in the output file")
     args = parser.parse_args()
 
     import traceback
@@ -39,7 +40,10 @@ def main():
                 except Exception:
                     quant_type = "UNKNOWN"
                 print(f"{clean_name}: quant_type={quant_type}, raw_value={raw_value}")
-                f.write(f"{clean_name}={quant_type} ({raw_value})\n")
+                shape = ""
+                if args.include_weight_shapes and tensor.name.endswith(".weight"):
+                    shape = "\t" + ",".join(str(dimension) for dimension in tensor.shape)
+                f.write(f"{clean_name}={quant_type} ({raw_value}){shape}\n")
         print(f"Quantization data written to: {args.output}")
     except Exception as e:
         print("Error during tensor processing or writing:")

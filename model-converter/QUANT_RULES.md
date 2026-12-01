@@ -5,6 +5,34 @@ not the original Hugging Face module names. Rules select precision; llama.cpp
 still decides whether a tensor is eligible and whether its shape supports it.
 Generated tensor expressions are escaped and anchored to avoid prefix matches.
 
+## MoE mixed precision
+
+Select the mode for one MoE conversion with
+`python model_converter.py --single owner/model --quant-mode moe-mixed`.
+For an existing floating-point GGUF input, use
+`python make_files.py owner/model --is_moe --quant-mode moe-mixed`.
+
+The mode builds the low-bit presets available in `quant_configs.json` with an
+importance matrix and adds `-moe-mixed` to their filenames. The default
+`normal` mode uses the existing quantization rules and preset selection.
+
+[The MoE rule set](quant_rules_moe_mixed.json) assigns routed expert types by
+preset and row width. Main attention starts at Q5_K, attention gates at Q6_K,
+and SSM outputs, shared experts, and the named hyperconnection projections at
+Q8_0. Higher native choices are retained when the quantizer supplies a native
+plan. Named hyperconnection inject and PLE weights keep their input type.
+
+The first and last 10% of block order receive additional protection. Main
+attention there starts at Q6_K, and a stronger compatible normal-rule bump
+can still apply. For fused MoE layers whose down width fits Q2_0 but excludes
+K-quants, the two- and three-bit presets mix Q2_0 and IQ4_NL. The Q2_0 quota
+goes to the earliest eligible interior blocks. Edge blocks use IQ4_NL down
+weights and a higher gate/up type. This allocation is a rule of thumb based
+on model layout and block order.
+
+The mode expects floating-point routed expert weights without separate scale
+tensors.
+
 ## Native precision floor
 
 For mixed presets, the converter first runs the selected llama-quantize binary

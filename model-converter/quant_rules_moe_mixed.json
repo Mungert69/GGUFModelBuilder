@@ -1,0 +1,101 @@
+{
+    "block_sizes": {
+        "IQ1_S": 256,
+        "IQ1_M": 256,
+        "IQ2_XXS": 256,
+        "IQ2_XS": 256,
+        "IQ2_S": 256,
+        "IQ3_XXS": 256,
+        "IQ3_S": 256,
+        "IQ4_NL": 32,
+        "IQ4_XS": 256,
+        "Q2_0": 64,
+        "Q2_K": 256,
+        "Q3_K": 256,
+        "Q4_K": 256,
+        "Q5_K": 256,
+        "Q6_K": 256,
+        "Q8_0": 32
+    },
+    "routed_types": [
+        {
+            "preset_prefixes": ["Q1_", "IQ1_", "TQ1_"],
+            "gate_up": ["IQ2_XXS", "Q2_0", "IQ4_NL"],
+            "down": ["Q2_0", "IQ4_NL"]
+        },
+        {
+            "preset_prefixes": ["IQ2_"],
+            "gate_up": ["IQ2_S", "Q2_0", "IQ4_NL"],
+            "down": ["Q2_K", "Q2_0", "IQ4_NL"],
+            "fused_narrow": {
+                "gate_up": ["IQ2_XXS", "Q2_0", "IQ4_NL"],
+                "edge_gate_up": ["IQ2_XS", "IQ4_NL"],
+                "down_low_fraction": 0.625
+            }
+        },
+        {
+            "preset_prefixes": ["Q2_", "TQ2_"],
+            "gate_up": ["IQ2_S", "Q2_0", "IQ4_NL"],
+            "down": ["Q2_K", "Q2_0", "IQ4_NL"],
+            "fused_narrow": {
+                "gate_up": ["IQ2_XS", "Q2_0", "IQ4_NL"],
+                "edge_gate_up": ["IQ2_S", "IQ4_NL"],
+                "down_low_fraction": 0.5
+            }
+        },
+        {
+            "preset_prefixes": ["IQ3_S", "IQ3_M"],
+            "gate_up": ["IQ3_XXS", "IQ4_NL"],
+            "down": ["Q3_K", "IQ4_NL"],
+            "fused_narrow": {
+                "gate_up": ["IQ2_S", "IQ4_NL"],
+                "edge_gate_up": ["IQ3_XXS", "IQ4_NL"],
+                "down_low_fraction": 0.125
+            }
+        },
+        {
+            "preset_prefixes": ["Q3_", "IQ3_"],
+            "gate_up": ["IQ3_XXS", "IQ4_NL"],
+            "down": ["Q3_K", "IQ4_NL"],
+            "fused_narrow": {
+                "gate_up": ["IQ2_XS", "IQ4_NL"],
+                "edge_gate_up": ["IQ2_S", "IQ4_NL"],
+                "down_low_fraction": 0.25
+            }
+        }
+    ],
+    "rules": [
+        {
+            "layer_name": ["ffn_gate_exps", "ffn_up_exps", "ffn_gate_up_exps", "ffn_gate_chexps", "ffn_up_chexps"],
+            "rank": 3,
+            "routed_role": "gate_up"
+        },
+        {
+            "layer_name": ["ffn_down_exps", "ffn_down_chexps"],
+            "rank": 3,
+            "routed_role": "down",
+            "edge_types": {"Q2_0": "IQ4_NL"}
+        },
+        {
+            "layer_name": ["attn_q", "attn_k", "attn_v", "attn_qkv", "attn_output", "ssm_in", "time_mix_key", "time_mix_value", "time_mix_output"],
+            "rank": 2,
+            "floor": ["Q5_K", "Q8_0"],
+            "edge_floor": ["Q6_K", "Q8_0"]
+        },
+        {
+            "layer_name": ["attn_gate", "attn_qkv_gate"],
+            "rank": 2,
+            "floor": ["Q6_K", "Q8_0"]
+        },
+        {
+            "layer_name": ["ssm_out", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "hc_attn_up", "hc_attn_down", "hc_ffn_up", "hc_ffn_down"],
+            "rank": 2,
+            "floor": ["Q8_0"]
+        },
+        {
+            "layer_name": ["hc_attn_inject", "hc_ffn_inject", "ple_conv1d", "ple_key", "ple_value"],
+            "rank": 2,
+            "preserve": true
+        }
+    ]
+}

@@ -32,7 +32,7 @@ class NVFP4Tests(unittest.TestCase):
             'blk.0.ssm_alpha': 'F32 (0)',
             'token_embd': 'BF16 (30)',
             'output': 'F16 (1)',
-        }, 1)
+        }, 1, {})
         process = namespace['process_quantization']
         subprocess = Mock()
         subprocess.run.return_value = Mock(returncode=0, stdout=b'', stderr=b'')

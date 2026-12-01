@@ -738,7 +738,7 @@ class ModelConverter:
                 except Exception as e:
                     print(f"❌ Failed to clear cache for {model_id}: {e}")
 
-    def convert_model(self, model_id, is_moe, daemon_mode=False, nocheck=False, mxfp4=False, force_new_imatrix=False):
+    def convert_model(self, model_id, is_moe, daemon_mode=False, nocheck=False, mxfp4=False, force_new_imatrix=False, quant_mode="normal"):
         """
         Run the conversion pipeline for a given model using the run_script function.
 
@@ -749,7 +749,10 @@ class ModelConverter:
             nocheck (bool): If True, bypass running/max attempts/disk space checks.
             mxfp4 (bool): If True, convert to MXFP4 GGUF instead of BF16.
             force_new_imatrix (bool): Generate a fresh local imatrix instead of downloading or reusing one.
+            quant_mode (str): Select the tensor precision policy.
         """
+        if quant_mode == "moe-mixed" and (not is_moe or mxfp4):
+            raise ValueError("MoE mixed precision requires a MoE model and a floating-point source")
         print(f"Begin convert_model for {model_id}. nocheck={nocheck}, mxfp4={mxfp4}")
         success = False  # Ensure success is always defined
 
@@ -856,6 +859,8 @@ class ModelConverter:
                     make_files_args += ["--resume_quant", quant_progress]
                 if force_new_imatrix:
                     make_files_args.append("--force-new-imatrix")
+                if quant_mode != "normal":
+                    make_files_args.extend(["--quant-mode", quant_mode])
                 if not self.run_script("make_files.py", make_files_args):
                     print("Script make_files.py failed.")
                     success = False
@@ -1013,7 +1018,12 @@ if __name__ == "__main__":
     parser.add_argument("--nocheck", action="store_true", help="Bypass model running/max attempts/disk space checks")
     parser.add_argument("--mxfp4", action="store_true", help="Convert to MXFP4 GGUF instead of BF16")
     parser.add_argument("--force-new-imatrix", action="store_true", help="Generate a new imatrix locally instead of using a cached or downloaded one")
+    parser.add_argument("--quant-mode", choices=("normal", "moe-mixed"), default="normal",
+                        help="Set the low-bit tensor precision policy for a single model")
     args = parser.parse_args()
+
+    if args.quant_mode == "moe-mixed" and (args.daemon or args.mxfp4):
+        parser.error("--quant-mode moe-mixed requires --single and a floating-point source")
 
     converter = ModelConverter()
     if args.max_parameters is not None:
@@ -1035,4 +1045,5 @@ if __name__ == "__main__":
             nocheck=args.nocheck,
             mxfp4=args.mxfp4,
             force_new_imatrix=args.force_new_imatrix,
+            quant_mode=args.quant_mode,
         )

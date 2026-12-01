@@ -14,7 +14,7 @@ def load_policy():
     names = {'iq_ladder', 'k1_ladder', 'k_ladder', 'iq_overflow_ladder', 'quant_substitutions'}
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) or
              (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in n.targets))]
-    namespace = dict(json=json, re=re, shlex=shlex)
+    namespace = dict(json=json, re=re, shlex=shlex, Path=Path, __file__=str(SCRIPTS / 'tensor_list_builder.py'))
     exec(compile(ast.Module(body=nodes, type_ignores=[]), 'tensor_list_builder.py', 'exec'), namespace)
     return namespace
 
@@ -124,7 +124,7 @@ class QuantRuleCoverageTests(unittest.TestCase):
         namespace['get_current_quant_types'] = lambda _: ({
             'blk.0.ffn_gate': 'BF16', 'blk.0.ffn_gate_inp_shexp': 'BF16',
             'blk.1.ffn_gate_up_exps': 'BF16', 'blk.1.ffn_gate_chexps': 'BF16',
-        }, 1)
+        }, 1, {})
         for base in ('NVFP4', 'Q2_K', 'IQ3_S', 'Q4_0', 'Q8_0'):
             args = shlex.split(namespace['process_quantization']('unused', str(SCRIPTS / 'quant_rules.json'), base, True))
             patterns = [args[i + 1].rsplit('=', 1) for i in range(0, len(args), 2)]
@@ -135,13 +135,40 @@ class QuantRuleCoverageTests(unittest.TestCase):
     def test_native_mxfp4_policy_remains_delegated(self):
         self.assertTrue(self.policy['uses_native_llama_tensor_mixing']('MXFP4_MOE'))
 
+    def test_low_bit_preset_preserves_small_unknown_attention_weights(self):
+        namespace = load_policy()
+        shapes = {
+            'blk.12.attn_rel': (2304, 384),
+            'blk.12.attn_sink_proj': (2304, 24),
+            'blk.12.attn_k': (2304, 24),
+            'blk.12.attn_unknown_large': (1000, 1000),
+            'blk.12.attn_unknown_vector': (128,),
+            'blk.12.attn_unknown_3d': (64, 64, 2),
+            'blk.12.ffn_unknown': (64, 64),
+            'blk.12.attn_existing_quant': (64, 64),
+        }
+        source = dict.fromkeys(shapes, 'BF16 (30)')
+        source['blk.12.attn_sink_proj'] = 'F16 (1)'
+        source['blk.12.attn_existing_quant'] = 'Q8_0 (8)'
+        namespace['get_current_quant_types'] = lambda _: (source, 23, shapes)
+        process = namespace['process_quantization']
+        rules = str(SCRIPTS / 'quant_rules.json')
+        native = {'blk.12.attn_rel.weight': 'iq2_xs', 'blk.12.attn_sink_proj.weight': 'iq2_xs'}
+
+        args = shlex.split(process('unused', rules, 'IQ2_XS', True, native_types=native))
+        self.assertEqual(args, [
+            '--tensor-type', r'^blk\.12\.attn_rel(?:\.weight)?$=BF16',
+            '--tensor-type', r'^blk\.12\.attn_sink_proj(?:\.weight)?$=F16',
+        ])
+        self.assertEqual(process('unused', rules, 'Q8_0', True), '')
+
     def test_native_precision_is_a_floor_for_protective_bumps(self):
         namespace = load_policy()
         namespace['get_current_quant_types'] = lambda _: ({
             'blk.0.ffn_down': 'BF16', 'blk.0.ffn_up': 'BF16',
             'blk.4.ffn_down': 'BF16', 'blk.0.attn_gate': 'BF16',
             'blk.0.ssm_beta_alpha': 'BF16',
-        }, 23)
+        }, 23, {})
         native = {'blk.0.ffn_down.weight': 'q6_K', 'blk.0.ffn_up.weight': 'q4_K',
                   'blk.4.ffn_down.weight': 'q6_K', 'blk.0.attn_gate.weight': 'q4_K',
                   'blk.0.ssm_beta_alpha.weight': 'f16'}
@@ -160,6 +187,79 @@ class QuantRuleCoverageTests(unittest.TestCase):
         self.assertFalse(exceeds('Q5_K', 'unknown_future_type'))
         self.assertFalse(exceeds('IQ4_NL', 'Q4_K'))
         self.assertTrue(exceeds('Q6_K', 'IQ4_XS'))
+
+
+    def test_moe_mixed_assigns_types_by_role_and_row_width(self):
+        namespace = load_policy()
+        shapes = {
+            'blk.0.attn_qkv': (2560, 10240),
+            'blk.0.attn_gate': (2560, 6144),
+            'blk.0.attn_sink_proj': (2304, 24),
+            'blk.0.ffn_gate_exps': (2560, 640, 512),
+            'blk.0.ffn_down_exps': (640, 2560, 512),
+            'blk.0.ffn_down_shexp': (640, 2560),
+            'blk.0.ple_key': (2560, 10240),
+            'blk.1.ffn_gate_up_exps': (2304, 2304, 128),
+            'blk.1.ffn_down_exps': (1152, 2304, 128),
+        }
+        source = dict.fromkeys(shapes, 'BF16 (30)')
+        namespace['get_current_quant_types'] = lambda _: (source, 23, shapes)
+        process = namespace['process_quantization']
+        rules = str(SCRIPTS / 'quant_rules.json')
+        native = {name + '.weight': 'iq2_xxs' for name in shapes}
+        native['blk.0.attn_qkv.weight'] = 'q6_K'
+        args = shlex.split(process('unused', rules, 'IQ1_M', True,
+                                   native_types=native, quant_mode='moe-mixed'))
+        selected = dict(arg.rsplit('=', 1) for arg in args[1::2])
+        expected = {
+            'blk.0.attn_gate': 'Q6_K',
+            'blk.0.attn_sink_proj': 'BF16',
+            'blk.0.ffn_gate_exps': 'IQ2_XS',
+            'blk.0.ffn_down_exps': 'IQ4_NL',
+            'blk.0.ffn_down_shexp': 'Q8_0',
+            'blk.0.ple_key': 'BF16',
+            'blk.1.ffn_gate_up_exps': 'IQ2_XS',
+            'blk.1.ffn_down_exps': 'IQ4_NL',
+        }
+        self.assertEqual(selected, {
+            '^' + re.escape(name) + r'(?:\.weight)?$': kind for name, kind in expected.items()
+        })
+        self.assertEqual(process('unused', rules, 'Q8_0', True, quant_mode='moe-mixed'),
+                         process('unused', rules, 'Q8_0', True))
+        with self.assertRaisesRegex(ValueError, 'requires a Mixture of Experts'):
+            process('unused', rules, 'IQ1_M', quant_mode='moe-mixed')
+        source['blk.0.ffn_down_exps.scale'] = 'F32 (0)'
+        with self.assertRaisesRegex(ValueError, 'no separate scales'):
+            process('unused', rules, 'IQ1_M', True, quant_mode='moe-mixed')
+
+    def test_moe_mixed_keeps_both_ends_higher_with_fused_narrow_experts(self):
+        namespace = load_policy()
+        roles = {
+            'ffn_down_exps': (1152, 2304, 128),
+            'ffn_gate_up_exps': (2304, 2304, 128),
+            'attn_qkv': (2304, 2304),
+            'ssm_out': (2304, 2304),
+        }
+        shapes = {f'blk.{block}.{role}': shape for block in range(24) for role, shape in roles.items()}
+        namespace['get_current_quant_types'] = lambda _: (dict.fromkeys(shapes, 'BF16 (30)'), 23, shapes)
+        rules = str(SCRIPTS / 'quant_rules.json')
+        args = shlex.split(namespace['process_quantization'](
+            'unused', rules, 'IQ3_XXS', True, quant_mode='moe-mixed'
+        ))
+        selected = dict(arg.rsplit('=', 1) for arg in args[1::2])
+
+        def kind(block, role):
+            return selected['^' + re.escape(f'blk.{block}.{role}') + r'(?:\.weight)?$']
+
+        self.assertEqual(sum(kind(block, 'ffn_down_exps') == 'Q2_0' for block in range(24)), 6)
+        for block in (0, 1, 2, 21, 22, 23):
+            self.assertEqual(kind(block, 'ffn_down_exps'), 'IQ4_NL')
+            self.assertEqual(kind(block, 'ffn_gate_up_exps'), 'IQ2_S')
+            self.assertEqual(kind(block, 'attn_qkv'), 'Q6_K')
+        self.assertEqual(kind(3, 'ffn_down_exps'), 'Q2_0')
+        self.assertEqual(kind(3, 'ffn_gate_up_exps'), 'IQ2_XS')
+        self.assertEqual(kind(3, 'attn_qkv'), 'Q5_K')
+        self.assertEqual(kind(3, 'ssm_out'), 'Q8_0')
 
 
 if __name__ == '__main__':

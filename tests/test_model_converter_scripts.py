@@ -292,6 +292,9 @@ def _build_stub_modules(stub_dir: Path) -> None:
     _write_file(
         stub_dir / "tensor_list_builder.py",
         """
+        def is_low_bit_preset(*args, **kwargs):
+            return True
+
         def process_quantization(*args, **kwargs):
             return {}
         """,
