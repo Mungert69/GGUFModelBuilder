@@ -31,8 +31,22 @@ goes to the earliest eligible interior blocks. Edge blocks use IQ4_NL down
 weights and a higher gate/up type. This allocation is a rule of thumb based
 on model layout and block order.
 
-The mode expects floating-point routed expert weights without separate scale
-tensors.
+By default the mode expects floating-point routed expert weights without separate
+scale tensors. To import a model with native packed experts, use
+`python model_converter.py --single owner/model --quant-mode moe-mixed --native-source`.
+This uses llama.cpp's `--outtype auto` and expects a converter and quantizer
+that support the architecture. For Inkling this retains native NVFP4 and decodes
+the MXFP8 blocks during import.
+
+An existing single-file native GGUF can be placed at
+`~/code/models/<model>/<model>-native-source.gguf` and used with
+`python make_files.py owner/model --is_moe --quant-mode moe-mixed --native-source`.
+The planner copies a packed expert when its storage precision already fits the
+chosen rule. It requantizes to a smaller compatible type only when the source
+needs no separate scales or the architecture supports those scales on the new
+type. The scaled requantization path is enabled for Inkling. Companion scale
+tensors are checked against the source before upload. A locally generated
+importance matrix uses the native GGUF directly.
 
 ## Native precision floor
 

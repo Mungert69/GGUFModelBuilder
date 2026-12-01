@@ -371,11 +371,12 @@ def protective_bump_exceeds_native(suggested: str, native: str) -> bool:
     bits = {
         'Q1_0': 1.125, 'IQ1_S': 1.5625, 'IQ1_M': 1.75,
         'IQ2_XXS': 2.0625, 'IQ2_XS': 2.3125, 'IQ2_S': 2.5625,
-        'Q2_K': 2.625, 'IQ3_XXS': 3.0625, 'Q3_K': 3.4375,
+        'Q2_0': 2.25, 'Q2_K': 2.625, 'IQ3_XXS': 3.0625, 'Q3_K': 3.4375,
         'IQ3_S': 3.4375, 'IQ4_XS': 4.25, 'IQ4_NL': 4.5,
         'Q4_0': 4.5, 'Q4_1': 5, 'Q4_K': 4.5,
         'Q5_0': 5.5, 'Q5_1': 6, 'Q5_K': 5.5,
         'Q6_K': 6.5625, 'Q8_0': 8.5, 'Q8_1': 9,
+        'NVFP4': 4.5, 'MXFP4': 4.25, 'F8_E4M3': 8, 'MXFP8': 8.25,
         'F16': 16, 'BF16': 16, 'F32': 32,
     }
     suggested, native = suggested.upper(), native.upper()
@@ -461,7 +462,7 @@ def moe_mixed_tensor_type(rule, shape, source_type, routed_types, block_sizes, n
     return compatible
 
 
-def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str, is_moe: bool = False, precision_override: str = None, native_types: dict = None, quant_mode: str = "normal"):
+def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str, is_moe: bool = False, precision_override: str = None, native_types: dict = None, quant_mode: str = "normal", native_source: bool = False):
     """
     Process quantization for a model based on JSON rules
     
@@ -476,7 +477,14 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
         quant_rules = json.load(f).get('rules', [])
     
     # Get current quantization types and max layer order
-    current_quants, max_layer_order, weight_shapes = get_current_quant_types(gguf_file)
+    if native_source:
+        if quant_mode != "moe-mixed" or not is_low_bit_preset(target_type):
+            raise ValueError("Native MoE input requires a low-bit moe-mixed preset")
+        from native_moe_source import native_source_metadata
+        architecture, current_quants, weight_shapes = native_source_metadata(gguf_file)
+        max_layer_order = max(map(extract_layer_order, current_quants), default=-1)
+    else:
+        current_quants, max_layer_order, weight_shapes = get_current_quant_types(gguf_file)
 
     # Native llama-quantize mixing types manage tensor selection internally.
     # We must not emit extra --tensor-type overrides for them.
@@ -484,6 +492,7 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
         return ""
 
     mixed_rules = {}
+    packed_experts = set()
     if quant_mode == "moe-mixed" and is_low_bit_preset(target_type):
         if not is_moe:
             raise ValueError("MoE mixed precision requires a Mixture of Experts model")
@@ -503,9 +512,26 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
         ]
         if not routed_weights:
             raise ValueError("MoE mixed precision requires recognized 3D routed expert weights")
-        if any(current_quants[name].split(" (", 1)[0] not in {"F16", "BF16", "F32"}
-               or name + ".scale" in current_quants for name in routed_weights):
-            raise ValueError("MoE mixed precision requires floating-point routed experts with no separate scales")
+        for name in routed_weights:
+            source_type = current_quants[name].split(" (", 1)[0]
+            scale = name + ".scale"
+            input_scale = name + ".input_scale"
+            has_scale = scale in current_quants or input_scale in current_quants
+            if source_type in {"F16", "BF16", "F32"} and not has_scale:
+                continue
+            if not native_source or source_type not in {"NVFP4", "MXFP4", "F8_E4M3", "MXFP8"}:
+                raise ValueError("MoE mixed precision requires floating-point routed experts with no separate scales or a supported --native-source")
+            if source_type in {"NVFP4", "F8_E4M3"} and scale not in current_quants:
+                raise ValueError(f"{name} requires an F32 weight scale")
+            for companion in (scale, input_scale):
+                if companion in current_quants and (
+                    current_quants[companion] != "F32"
+                    or weight_shapes[companion] not in {(1,), (weight_shapes[name][2],)}
+                ):
+                    raise ValueError(f"{companion} must be F32 with one value per tensor or expert")
+            packed_experts.add(name)
+        if native_source and not packed_experts:
+            raise ValueError("--native-source requires at least one packed routed expert weight")
         fused_choices = moe_mixed_fused_choices(
             routed_weights, weight_shapes, routed_types, mixed_config["block_sizes"], max_layer_order
         )
@@ -515,6 +541,28 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
     
     # Process each tensor
     for name, current_quant in current_quants.items():
+        source_type = current_quant.split(" (", 1)[0]
+        if native_source and name in packed_experts:
+            role = name.split(".", 2)[2]
+            order = extract_layer_order(name)
+            choice = moe_mixed_tensor_type(
+                mixed_rules[role], weight_shapes[name], "BF16", routed_types, mixed_config["block_sizes"], None,
+                routed_candidates=fused_choices.get(name), edge=is_moe_mixed_edge(order, max_layer_order),
+            )
+            # The Inkling graph consumes companion scales independently of the expert weight type.
+            has_scale = name + ".scale" in current_quants or name + ".input_scale" in current_quants
+            can_requantize = not has_scale or architecture in {"inkling2", "inkling2_loop"}
+            if choice and can_requantize and protective_bump_exceeds_native(source_type, choice):
+                quant_suggestions.append((name, choice, "Requantize native expert"))
+            else:
+                quant_suggestions.append((name, source_type, "Preserve native expert"))
+            continue
+        if native_source and (
+            source_type in {"NVFP4", "MXFP4", "F8_E4M3", "MXFP8"}
+            or name + ".scale" in current_quants or name + ".input_scale" in current_quants
+        ):
+            quant_suggestions.append((name, source_type, "Preserve native weight outside routed experts"))
+            continue
         # Skip changing quant type for mxfp4
         if "mxfp4" in str(current_quant).lower() and target_type != "NVFP4":
             print(f"[DEBUG] Preserving mxfp4 quantization for tensor: {name} (current_quant={current_quant})")
@@ -546,7 +594,7 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
                 raise ValueError(f'Native quantization plan missing tensor: {name}')
             if not protective_bump_exceeds_native(suggested_quant, native):
                 suggested_quant, reason, bump_applied = native, 'Preserving native precision floor', False
-        source_type = current_quant.split(" (", 1)[0]
+        policy_type = "BF16" if native_source and source_type == "Q8_0" else source_type
         if mixed_rules:
             layer = re.fullmatch(r"blk\.\d+\.(.+)", name)
             rule = mixed_rules.get(layer[1]) if layer else None
@@ -555,7 +603,7 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
                 shape = weight_shapes.get(name, ())
                 block_sizes = mixed_config["block_sizes"]
                 mixed_type = moe_mixed_tensor_type(
-                    rule, shape, source_type, routed_types, block_sizes, (native_types or {}).get(name + ".weight"),
+                    rule, shape, policy_type, routed_types, block_sizes, (native_types or {}).get(name + ".weight"),
                     routed_candidates=fused_choices.get(name), edge=edge,
                 )
                 normal_block = block_sizes.get(suggested_quant)
@@ -564,6 +612,8 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
                     and reason.startswith("Bumped from ") and normal_block and shape[0] % normal_block == 0
                     and protective_bump_exceeds_native(suggested_quant, mixed_type)
                 )
+                if rule.get("preserve") and mixed_type:
+                    mixed_type = source_type
                 if mixed_type and not keep_normal_edge:
                     suggested_quant, reason, bump_applied = mixed_type, "MoE mixed precision", True
 
@@ -579,7 +629,7 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
             quant_suggestions.append((name, suggested_quant, reason))
         else:
             if should_preserve_small_attention(
-                name, weight_shapes.get(name, ()), source_type, target_type, quant_rules
+                name, weight_shapes.get(name, ()), policy_type, target_type, quant_rules
             ):
                 quant_suggestions.append((name, source_type, "Preserve small attention weight"))
     # Sort by layer number before printing
@@ -617,6 +667,7 @@ def main():
                         help="Indicate if this is a Mixture of Experts model")
     parser.add_argument("--quant-mode", choices=("normal", "moe-mixed"), default="normal",
                         help="Set the low-bit tensor precision policy")
+    parser.add_argument("--native-source", action="store_true", help="Plan from a GGUF with native packed experts")
     
     args = parser.parse_args()
     
@@ -625,7 +676,8 @@ def main():
         quant_rules_file=args.quant_rules,
         target_type=args.target_type,
         is_moe=args.moe,
-        quant_mode=args.quant_mode
+        quant_mode=args.quant_mode,
+        native_source=args.native_source,
     )
     print(tensor_args)
 

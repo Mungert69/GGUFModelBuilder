@@ -738,7 +738,7 @@ class ModelConverter:
                 except Exception as e:
                     print(f"❌ Failed to clear cache for {model_id}: {e}")
 
-    def convert_model(self, model_id, is_moe, daemon_mode=False, nocheck=False, mxfp4=False, force_new_imatrix=False, quant_mode="normal"):
+    def convert_model(self, model_id, is_moe, daemon_mode=False, nocheck=False, mxfp4=False, force_new_imatrix=False, quant_mode="normal", native_source=False):
         """
         Run the conversion pipeline for a given model using the run_script function.
 
@@ -750,9 +750,12 @@ class ModelConverter:
             mxfp4 (bool): If True, convert to MXFP4 GGUF instead of BF16.
             force_new_imatrix (bool): Generate a fresh local imatrix instead of downloading or reusing one.
             quant_mode (str): Select the tensor precision policy.
+            native_source (bool): Preserve supported packed experts at import.
         """
         if quant_mode == "moe-mixed" and (not is_moe or mxfp4):
-            raise ValueError("MoE mixed precision requires a MoE model and a floating-point source")
+            raise ValueError("MoE mixed precision requires a MoE model and cannot use --mxfp4")
+        if native_source and quant_mode != "moe-mixed":
+            raise ValueError("--native-source requires --quant-mode moe-mixed")
         print(f"Begin convert_model for {model_id}. nocheck={nocheck}, mxfp4={mxfp4}")
         success = False  # Ensure success is always defined
 
@@ -826,7 +829,9 @@ class ModelConverter:
             self.model_catalog.mark_converting(model_id)
             # Check for existing output file before running download_convert.py
             company_name, base_name = model_id.split("/", 1)
-            if mxfp4:
+            if native_source:
+                output_path = os.path.join(os.path.expanduser("~/code/models"), base_name, f"{base_name}-native-source.gguf")
+            elif mxfp4:
                 output_path = os.path.join(os.path.expanduser("~/code/models"), base_name, f"{base_name}-mxfp4.gguf")
             else:
                 output_path = os.path.join(os.path.expanduser("~/code/models"), base_name, f"{base_name}-bf16.gguf")
@@ -836,7 +841,9 @@ class ModelConverter:
             else:
                 # Download and convert to BF16 or MXFP4
                 convert_args = [model_id]
-                if mxfp4:
+                if native_source:
+                    convert_args.append("--native-source")
+                elif mxfp4:
                     convert_args.append("--mxfp4")
                 if not self.run_script("download_convert.py", convert_args):
                     print("Script download_convert.py failed.")
@@ -861,12 +868,18 @@ class ModelConverter:
                     make_files_args.append("--force-new-imatrix")
                 if quant_mode != "normal":
                     make_files_args.extend(["--quant-mode", quant_mode])
+                if native_source:
+                    make_files_args.append("--native-source")
                 if not self.run_script("make_files.py", make_files_args):
                     print("Script make_files.py failed.")
                     success = False
 
             if success:
-                if not self.run_script("upload-files.py", [model_id.split('/')[-1]]):
+                upload_args = [base_name]
+                if quant_mode == "moe-mixed":
+                    upload_args.extend(["--skip-file", f"{base_name}-bf16.gguf",
+                                        "--skip-file", f"{base_name}-native-source.gguf"])
+                if not self.run_script("upload-files.py", upload_args):
                     print("Script upload-files.py failed.")
                     success = False
 
@@ -1020,10 +1033,13 @@ if __name__ == "__main__":
     parser.add_argument("--force-new-imatrix", action="store_true", help="Generate a new imatrix locally instead of using a cached or downloaded one")
     parser.add_argument("--quant-mode", choices=("normal", "moe-mixed"), default="normal",
                         help="Set the low-bit tensor precision policy for a single model")
+    parser.add_argument("--native-source", action="store_true", help="Preserve supported packed experts in the source GGUF")
     args = parser.parse_args()
 
     if args.quant_mode == "moe-mixed" and (args.daemon or args.mxfp4):
-        parser.error("--quant-mode moe-mixed requires --single and a floating-point source")
+        parser.error("--quant-mode moe-mixed requires --single and cannot use --mxfp4")
+    if args.native_source and args.quant_mode != "moe-mixed":
+        parser.error("--native-source requires --quant-mode moe-mixed")
 
     converter = ModelConverter()
     if args.max_parameters is not None:
@@ -1046,4 +1062,5 @@ if __name__ == "__main__":
             mxfp4=args.mxfp4,
             force_new_imatrix=args.force_new_imatrix,
             quant_mode=args.quant_mode,
+            native_source=args.native_source,
         )

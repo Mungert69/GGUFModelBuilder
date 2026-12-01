@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 import re
 import shlex
+import sys
 import unittest
+from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'model-converter'
 
@@ -260,6 +262,44 @@ class QuantRuleCoverageTests(unittest.TestCase):
         self.assertEqual(kind(3, 'ffn_gate_up_exps'), 'IQ2_XS')
         self.assertEqual(kind(3, 'attn_qkv'), 'Q5_K')
         self.assertEqual(kind(3, 'ssm_out'), 'Q8_0')
+
+    def test_native_moe_preserves_aligned_experts_and_only_requantizes_scaled_inkling(self):
+        policy = load_policy()
+        weight_shapes = {
+            f'blk.{block}.{role}': shape
+            for block in (0, 3, 23)
+            for role, shape in (('ffn_down_exps', (1152, 2304, 128)),
+                                ('ffn_gate_up_exps', (2304, 2304, 128)))
+        }
+        scale_shapes = {name + '.scale': (128,) for name in weight_shapes}
+        shapes = weight_shapes | scale_shapes
+        types = dict.fromkeys(weight_shapes, 'NVFP4') | dict.fromkeys(scale_shapes, 'F32')
+        metadata = Mock()
+        rules = str(SCRIPTS / 'quant_rules.json')
+
+        with patch.dict(sys.modules, {'native_moe_source': metadata}):
+            def plan(architecture):
+                metadata.native_source_metadata.return_value = (architecture, types, shapes)
+                args = policy['process_quantization'](
+                    'unused', rules, 'IQ3_XXS', True, quant_mode='moe-mixed', native_source=True,
+                )
+                return dict(arg.rsplit('=', 1) for arg in shlex.split(args)[1::2])
+
+            expected = {
+                'blk.0.ffn_gate_up_exps': 'IQ2_S',
+                'blk.3.ffn_gate_up_exps': 'IQ2_XS',
+                'blk.23.ffn_gate_up_exps': 'IQ2_S',
+                'blk.0.ffn_down_exps': 'NVFP4',
+                'blk.3.ffn_down_exps': 'Q2_0',
+                'blk.23.ffn_down_exps': 'NVFP4',
+            }
+            self.assertEqual(plan('inkling2_loop'), {
+                '^' + re.escape(name) + r'(?:\.weight)?$': kind for name, kind in expected.items()
+            })
+            self.assertEqual(set(plan('qwen3moe').values()), {'NVFP4'})
+            del types['blk.0.ffn_down_exps.scale']
+            with self.assertRaisesRegex(ValueError, 'requires an F32 weight scale'):
+                plan('inkling2_loop')
 
 
 if __name__ == '__main__':

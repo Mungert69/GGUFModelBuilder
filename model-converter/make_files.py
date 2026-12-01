@@ -491,7 +491,7 @@ def build_imatrix_urls(company_name, model_name):
         f"{IMATRIX_BASE_URL}{model_name_2}-GGUF/resolve/main/{model_name_2}-imatrix.gguf"
     ]
 
-def download_imatrix(input_dir, company_name, model_name, force_new=False):
+def download_imatrix(input_dir, company_name, model_name, force_new=False, input_model=None):
     """Download or generate the imatrix file and upload it to Hugging Face Hub."""
     parent_dir = os.path.abspath(os.path.join(input_dir, os.pardir))  # This properly gets parent
     imatrix_dir = os.path.join(parent_dir, "imatrix-files")
@@ -537,16 +537,16 @@ def download_imatrix(input_dir, company_name, model_name, force_new=False):
         if not downloaded:
             if not force_new:
                 print("All download attempts failed. Generating imatrix locally...")
-            bf16_model_path = os.path.join(input_dir, f"{model_name}-bf16.gguf")
-            if not os.path.exists(bf16_model_path):
-                raise FileNotFoundError(f"Cannot generate imatrix: {bf16_model_path} not found")
+            model_path = input_model or os.path.join(input_dir, f"{model_name}-bf16.gguf")
+            if not os.path.exists(model_path):
+                raise FileNotFoundError(f"Cannot generate imatrix: {model_path} not found")
             imatrix_train_set = f"{run_dir}/imatrix-train-set"
             generate_tmp = f"{imatrix_file}.generate"
             if os.path.exists(generate_tmp):
                 os.remove(generate_tmp)
             command = [
                 f"{base_dir}/llama.cpp/llama-imatrix",
-                "-m", bf16_model_path,
+                "-m", model_path,
                 "-f", imatrix_train_set,
                 "-o", generate_tmp,
                 "--threads", str(threads)
@@ -593,7 +593,7 @@ def needs_compatibility_check(quant_type, tensor_type, embed_type):
 
 def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None, embed_type=None, 
                         use_imatrix=None, use_pure=False, allow_requantize=False, is_moe=False, precision_override=None,
-                        quant_mode="normal"):
+                        quant_mode="normal", native_source=False):
     """Perform quantization with automatic fallback for Q5_K/Q6_K tensor/embed types"""
     temp_output = f"{output_path}.tmp"
     tensor_args = process_quantization(
@@ -603,6 +603,7 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
         is_moe=is_moe,
         precision_override=precision_override,
         quant_mode=quant_mode,
+        native_source=native_source,
     )
     print(f"is_moe is {is_moe} using tensor args : {tensor_args}")
 
@@ -610,7 +611,7 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
         """Helper function to run quantization with specific types"""
         print(f"trying with quants embedding {e_type} output {t_type} quant type {quant_type}")
         command = [f"{base_dir}/llama.cpp/llama-quantize"]
-        if allow_requantize:
+        if allow_requantize or native_source:
             command.append("--allow-requantize")
         if use_imatrix:
             command.extend(["--imatrix", use_imatrix])
@@ -643,7 +644,8 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
             effective_tensor_args = process_quantization(
                 gguf_file=model_path, quant_rules_file=quant_rules_path,
                 target_type=quant_type, is_moe=is_moe,
-                precision_override=precision_override, native_types=native_types, quant_mode=quant_mode)
+                precision_override=precision_override, native_types=native_types, quant_mode=quant_mode,
+                native_source=native_source)
         command.extend(shlex.split(effective_tensor_args))
         command.extend([model_path, temp_output, cli_quant_type])
         command.append(str(threads))
@@ -662,6 +664,13 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
                 print("Errors:", result.stderr.decode("utf-8"))
             except UnicodeDecodeError:
                 print("Errors (non-UTF8):", result.stderr.decode("utf-8", errors="replace"))
+        if native_source and result.returncode == 0:
+            from native_moe_source import verify_native_output
+            try:
+                verify_native_output(model_path, temp_output, effective_tensor_args)
+            except Exception:
+                Path(temp_output).unlink(missing_ok=True)
+                raise
         return result
 
     # First try with original types
@@ -698,14 +707,17 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
         pass
     return False
 
-def quantize_model(input_model, company_name, base_name, allow_requantize=False, is_moe=False, resume_quant=None, force_new_imatrix=False, quant_mode="normal"):
+def quantize_model(input_model, company_name, base_name, allow_requantize=False, is_moe=False, resume_quant=None, force_new_imatrix=False, quant_mode="normal", native_source=False):
     """Quantize the model and upload files following HF standards, with progress tracking."""
     # Setup paths and directories
     input_dir = os.path.dirname(input_model)
     output_dir = input_dir
-    bf16_model_file = os.path.join(input_dir, f"{base_name}-bf16.gguf")
     model_id = f"{company_name}/{base_name}" if company_name else base_name
     mixed_mode = quant_mode == "moe-mixed"
+    if native_source and not mixed_mode:
+        raise ValueError("--native-source requires --quant-mode moe-mixed")
+    if not os.path.isfile(input_model):
+        raise FileNotFoundError(f"Input GGUF not found: {input_model}")
     if mixed_mode:
         if not is_moe:
             raise ValueError("MoE mixed precision requires a Mixture of Experts model")
@@ -718,6 +730,10 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
         ]
         if not filtered_configs:
             raise ValueError("MoE mixed precision requires a low-bit preset in quant_configs.json")
+        if native_source:
+            # Validate the input before generating the importance matrix.
+            process_quantization(input_model, quant_rules_path, filtered_configs[0][1],
+                                 is_moe=True, quant_mode=quant_mode, native_source=True)
     # On a resumed conversion, retain the last completed quant while ensuring the
     # imatrix exists. Otherwise a stop during imatrix recovery would replace useful
     # resume state with the sentinel value "imatrix".
@@ -725,13 +741,9 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
         catalog.set_quant_progress(f"{company_name}/{base_name}", "imatrix")
 
     imatrix_file = download_imatrix(
-        input_dir, company_name, base_name, force_new=force_new_imatrix
+        input_dir, company_name, base_name, force_new=force_new_imatrix, input_model=input_model
     )
     repo_id = f"{HF_USERNAME}/{base_name}-GGUF"
-
-    # Validate BF16 model exists
-    if not os.path.exists(bf16_model_file):
-        raise FileNotFoundError(f"BF16 model not found: {bf16_model_file}")
 
     os.makedirs(output_dir, exist_ok=True)
 
@@ -742,7 +754,8 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
     # Progress tracking: determine where to resume
     # Keep resume markers separate even though both modes publish the same paths.
     # Old mixed markers refer to suffixed files and must be rebuilt too.
-    quant_names = [f"{quant_mode}:{cfg[0]}" if mixed_mode else cfg[0] for cfg in filtered_configs]
+    progress_prefix = "moe-mixed:native:" if native_source else "moe-mixed:" if mixed_mode else ""
+    quant_names = [progress_prefix + cfg[0] for cfg in filtered_configs]
     start_idx = 0
     # Ignore "imatrix" as a valid resume_quant
     if resume_quant == "imatrix":
@@ -777,7 +790,7 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                 precision_override = "F16"
 
             success = quantize_with_fallback(
-                bf16_model_file,
+                input_model,
                 output_path,
                 quant_type,
                 tensor_type=tensor_type,
@@ -788,6 +801,7 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                 is_moe=is_moe,
                 precision_override=precision_override,
                 quant_mode=quant_mode,
+                native_source=native_source,
             )
 
             if not success:
@@ -893,7 +907,8 @@ def main():
     parser.add_argument("--is_moe", action="store_true", help="The model is a MOE model")
     parser.add_argument("--quant-mode", choices=("normal", "moe-mixed"), default="normal",
                         help="Set the low-bit tensor precision policy")
-    parser.add_argument("--resume_quant", type=str, default=None, help="Resume after this completed quant (use moe-mixed:<name> for mixed mode)")
+    parser.add_argument("--native-source", action="store_true", help="Use the local native-source GGUF for moe-mixed")
+    parser.add_argument("--resume_quant", type=str, default=None, help="Resume after this completed quant (mixed markers start with moe-mixed: or moe-mixed:native:)")
     parser.add_argument("--force-new-imatrix", action="store_true", help="Generate a new imatrix locally instead of using a cached or downloaded one")
     parser.add_argument("--threads", type=int, default=None, help="Number of threads to use (default: half of CPU cores)")
 
@@ -912,8 +927,9 @@ def main():
     company_name, model_name = args.model_id.split("/", 1)
     model_dir = os.path.join(base_dir, model_name)
     allow_requantize = args.allow_requantize
+    source_suffix = "native-source" if args.native_source else "bf16"
     quantize_model(
-        os.path.join(model_dir, f"{model_name}-bf16.gguf"),
+        os.path.join(model_dir, f"{model_name}-{source_suffix}.gguf"),
         company_name,
         model_name,
         allow_requantize,
@@ -921,6 +937,7 @@ def main():
         args.resume_quant,
         args.force_new_imatrix,
         quant_mode=args.quant_mode,
+        native_source=args.native_source,
     )
 
 if __name__ == "__main__":

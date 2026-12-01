@@ -76,7 +76,9 @@ def main():
     # Parse arguments
     parser = argparse.ArgumentParser(description="Download HF model and convert to GGUF format")
     parser.add_argument("repo_id", help="Hugging Face repository ID (e.g., google/gemma-3-1b-it)")
-    parser.add_argument("--mxfp4", action="store_true", help="Convert to MXFP4 GGUF instead of BF16")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--mxfp4", action="store_true", help="Convert to MXFP4 GGUF instead of BF16")
+    source.add_argument("--native-source", action="store_true", help="Use llama.cpp auto conversion to preserve supported native formats")
     parser.add_argument("--no-cleanup", action="store_true", help="Do not clean up cache directory after conversion")
     args = parser.parse_args()
 
@@ -87,7 +89,10 @@ def main():
     company_name, model_name = repo_id.split("/", 1)
     output_dir = os.path.join(base_dir, model_name)
     os.makedirs(output_dir, exist_ok=True)
-    if args.mxfp4:
+    if args.native_source:
+        output_file = os.path.join(output_dir, f"{model_name}-native-source.gguf")
+        outtype = "auto"
+    elif args.mxfp4:
         output_file = os.path.join(output_dir, f"{model_name}-mxfp4.gguf")
         outtype = "mxfp4"
     else:
@@ -207,11 +212,12 @@ def main():
 
     if not output_exists:
         print(f"No {outtype.upper()} output at {output_file}, converting...")
+        convert_output = output_file + ".tmp" if args.native_source else output_file
 
         convert_command = [
             "python3", convert_script_path,
             model_snapshot_dir,
-            "--outfile", output_file,
+            "--outfile", convert_output,
             "--model-name", model_name,
             "--outtype", outtype
         ]
@@ -220,8 +226,12 @@ def main():
         result = subprocess.run(convert_command, capture_output=True, text=True)
 
         if result.returncode == 0:
+            if args.native_source:
+                os.replace(convert_output, output_file)
             print(f"Successfully created {outtype.upper()} GGUF: {output_file}")
         else:
+            if args.native_source:
+                Path(convert_output).unlink(missing_ok=True)
             print("Error during conversion:")
             print(result.stderr)
             return 1  # Explicitly indicate failure
@@ -263,12 +273,13 @@ def main():
 
     # Add metadata using the imported function
     metadata_failed = False
-    try:
-        print(f"\nAdding metadata to the {outtype.upper()} GGUF file...")
-        add_metadata(output_file)  # Convert string to Path object
-    except Exception as e:
-        print(f"Failed to add metadata: {e}")
-        metadata_failed = True
+    if not args.native_source:
+        try:
+            print(f"\nAdding metadata to the {outtype.upper()} GGUF file...")
+            add_metadata(output_file)
+        except Exception as e:
+            print(f"Failed to add metadata: {e}")
+            metadata_failed = True
 
     # Try mmproj conversions (failures do not stop script)
     try:

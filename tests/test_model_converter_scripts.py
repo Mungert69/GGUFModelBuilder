@@ -30,6 +30,7 @@ EXPECTED_SCRIPT_NAMES = {
     "make_files.py",
     "mark_old_models_converted.py",
     "model_converter.py",
+    "native_moe_source.py",
     "recalc_model_sizes.py",
     "reset_attempts.py",
     "run_all_from_json.py",

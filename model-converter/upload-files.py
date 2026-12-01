@@ -80,6 +80,7 @@ def main():
     """
     parser = argparse.ArgumentParser(description="Upload GGUF files")
     parser.add_argument("model_name", help="Base model name (e.g. watt-tool-70b)")
+    parser.add_argument("--skip-file", action="append", default=[], help="Skip a working file by exact basename")
     args = parser.parse_args()
 
     # Load username from file
@@ -96,6 +97,8 @@ def main():
 
     # Upload all files
     for filename in os.listdir(upload_dir):
+        if filename in args.skip_file:
+            continue
         filepath = os.path.join(upload_dir, filename)
         if not os.path.isfile(filepath):
             continue
