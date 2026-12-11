@@ -37,7 +37,7 @@ from update_readme import update_readme  # Import the update_readme function
 from add_metadata_gguf import add_metadata
 from pathlib import Path
 
-def resolve_model_snapshot_dir(downloaded_files):
+def resolve_model_snapshot_dir(downloaded_files, revision=None):
     """
     Return the shared Hugging Face snapshot directory for a set of downloaded files.
 
@@ -46,6 +46,19 @@ def resolve_model_snapshot_dir(downloaded_files):
     """
     if not downloaded_files:
         return None
+
+    # A repo can gain a new commit between runs: unchanged files are reused from the
+    # old snapshot while new ones land in a fresh snapshot directory. Taking the
+    # common path then collapses to the `snapshots` parent, so anchor on the current
+    # revision instead.
+    if revision:
+        for path in downloaded_files:
+            parts = os.path.abspath(path).split(os.sep)
+            if "snapshots" in parts:
+                idx = len(parts) - 1 - parts[::-1].index("snapshots")
+                candidate = os.sep.join(parts[:idx + 1] + [revision])
+                if os.path.isdir(candidate):
+                    return candidate
 
     common_path = os.path.commonpath(downloaded_files)
     if os.path.isfile(common_path):
@@ -193,7 +206,9 @@ def main():
     )
     print(f"Download summary: reused {reused_count} file(s), downloaded {downloaded_count} file(s).")
 
-    model_snapshot_dir = resolve_model_snapshot_dir(downloaded_files)
+    model_snapshot_dir = resolve_model_snapshot_dir(
+        downloaded_files, revision=getattr(model_info, "sha", None)
+    )
     if not model_snapshot_dir:
         print("Error: could not determine model snapshot directory.")
         return 1

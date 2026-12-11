@@ -1,0 +1,520 @@
+{
+ "description": "Unsloth-UD approximation for low-bit MoE presets. Activated with --quant-mode mixed-v2; the default moe-mixed mode keeps using quant_rules_moe_mixed.json.",
+ "block_sizes": {
+  "IQ1_S": 256,
+  "IQ1_M": 256,
+  "IQ2_XXS": 256,
+  "IQ2_XS": 256,
+  "IQ2_S": 256,
+  "IQ3_XXS": 256,
+  "IQ3_S": 256,
+  "IQ4_NL": 32,
+  "IQ4_XS": 256,
+  "Q1_0": 128,
+  "Q2_0": 64,
+  "Q2_K": 256,
+  "Q3_K": 256,
+  "Q4_K": 256,
+  "Q5_K": 256,
+  "Q6_K": 256,
+  "Q8_0": 32,
+  "TQ1_0": 256,
+  "TQ2_0": 256
+ },
+ "gate_up_presets": [
+  "Q1_0",
+  "TQ1_0",
+  "TQ2_0"
+ ],
+ "routed_types": [
+  {
+   "preset_prefixes": [
+    "IQ1_S"
+   ],
+   "gate_up": [
+    "IQ1_S"
+   ],
+   "down": [
+    "IQ2_XXS"
+   ],
+   "shexp": [
+    "Q5_K"
+   ],
+   "hc_up": [
+    "Q4_K"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q4_K"
+   ],
+   "qkv_gate": [
+    "Q4_K"
+   ],
+   "attn": [
+    "Q5_K"
+   ]
+  },
+  {
+   "preset_prefixes": [
+    "IQ1_M"
+   ],
+   "gate_up": [
+    "IQ2_XXS"
+   ],
+   "down": [
+    "IQ2_XS"
+   ],
+   "shexp": [
+    "Q5_K"
+   ],
+   "hc_up": [
+    "Q4_K"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q4_K"
+   ],
+   "qkv_gate": [
+    "Q4_K"
+   ],
+   "attn": [
+    "Q5_K"
+   ]
+  },
+  {
+   "preset_prefixes": [
+    "IQ2_XXS"
+   ],
+   "gate_up": [
+    "IQ2_XXS"
+   ],
+   "down": [
+    "IQ2_XS"
+   ],
+   "shexp": [
+    "Q8_0"
+   ],
+   "hc_up": [
+    "Q4_K"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q6_K"
+   ],
+   "qkv_gate": [
+    "Q4_K"
+   ],
+   "attn": [
+    "Q6_K"
+   ],
+   "fused_narrow": {
+    "gate_up": [
+     "IQ2_XXS",
+     "Q2_0",
+     "IQ4_NL"
+    ],
+    "edge_gate_up": [
+     "IQ2_XS",
+     "IQ4_NL"
+    ],
+    "down_low_fraction": 0.625
+   }
+  },
+  {
+   "preset_prefixes": [
+    "IQ2_XS"
+   ],
+   "gate_up": [
+    "IQ2_XS"
+   ],
+   "down": [
+    "IQ2_S"
+   ],
+   "shexp": [
+    "Q8_0"
+   ],
+   "hc_up": [
+    "Q6_K"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q6_K"
+   ],
+   "qkv_gate": [
+    "Q5_K"
+   ],
+   "attn": [
+    "Q6_K"
+   ],
+   "fused_narrow": {
+    "gate_up": [
+     "IQ2_XXS",
+     "Q2_0",
+     "IQ4_NL"
+    ],
+    "edge_gate_up": [
+     "IQ2_XS",
+     "IQ4_NL"
+    ],
+    "down_low_fraction": 0.625
+   }
+  },
+  {
+   "preset_prefixes": [
+    "IQ2_S"
+   ],
+   "gate_up": [
+    "IQ2_S"
+   ],
+   "down": [
+    "IQ3_XXS"
+   ],
+   "shexp": [
+    "Q5_K"
+   ],
+   "hc_up": [
+    "Q6_K"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q6_K"
+   ],
+   "qkv_gate": [
+    "Q4_K"
+   ],
+   "attn": [
+    "Q6_K"
+   ],
+   "fused_narrow": {
+    "gate_up": [
+     "IQ2_XXS",
+     "Q2_0",
+     "IQ4_NL"
+    ],
+    "edge_gate_up": [
+     "IQ2_XS",
+     "IQ4_NL"
+    ],
+    "down_low_fraction": 0.625
+   }
+  },
+  {
+   "preset_prefixes": [
+    "IQ2_M"
+   ],
+   "gate_up": [
+    "IQ3_XXS"
+   ],
+   "down": [
+    "IQ3_S"
+   ],
+   "shexp": [
+    "Q5_K"
+   ],
+   "hc_up": [
+    "Q6_K"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q6_K"
+   ],
+   "qkv_gate": [
+    "Q4_K"
+   ],
+   "attn": [
+    "Q8_0"
+   ],
+   "fused_narrow": {
+    "gate_up": [
+     "IQ2_XXS",
+     "Q2_0",
+     "IQ4_NL"
+    ],
+    "edge_gate_up": [
+     "IQ2_XS",
+     "IQ4_NL"
+    ],
+    "down_low_fraction": 0.625
+   }
+  },
+  {
+   "preset_prefixes": [
+    "IQ3_XXS"
+   ],
+   "gate_up": [
+    "IQ3_XXS"
+   ],
+   "down": [
+    "IQ3_S"
+   ],
+   "shexp": [
+    "Q8_0"
+   ],
+   "hc_up": [
+    "Q8_0"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q8_0"
+   ],
+   "qkv_gate": [
+    "Q6_K"
+   ],
+   "attn": [
+    "Q8_0"
+   ]
+  },
+  {
+   "preset_prefixes": [
+    "IQ3_S"
+   ],
+   "gate_up": [
+    "IQ4_XS"
+   ],
+   "down": [
+    "Q4_K"
+   ],
+   "shexp": [
+    "Q6_K"
+   ],
+   "hc_up": [
+    "Q6_K"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q5_K"
+   ],
+   "qkv_gate": [
+    "Q5_K"
+   ],
+   "attn": [
+    "Q6_K"
+   ],
+   "fused_narrow": {
+    "gate_up": [
+     "IQ2_S",
+     "IQ4_NL"
+    ],
+    "edge_gate_up": [
+     "IQ3_XXS",
+     "IQ4_NL"
+    ],
+    "down_low_fraction": 0.125
+   }
+  },
+  {
+   "preset_prefixes": [
+    "Q2_",
+    "TQ2_"
+   ],
+   "gate_up": [
+    "IQ3_XXS"
+   ],
+   "down": [
+    "IQ3_S"
+   ],
+   "shexp": [
+    "Q5_K"
+   ],
+   "hc_up": [
+    "Q8_0"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q8_0"
+   ],
+   "qkv_gate": [
+    "Q5_K"
+   ],
+   "attn": [
+    "Q8_0"
+   ],
+   "fused_narrow": {
+    "gate_up": [
+     "IQ2_XS",
+     "Q2_0",
+     "IQ4_NL"
+    ],
+    "edge_gate_up": [
+     "IQ2_S",
+     "IQ4_NL"
+    ],
+    "down_low_fraction": 0.5
+   }
+  },
+  {
+   "preset_prefixes": [
+    "Q3_",
+    "IQ3_"
+   ],
+   "gate_up": [
+    "IQ3_S"
+   ],
+   "down": [
+    "Q4_K"
+   ],
+   "shexp": [
+    "Q8_0"
+   ],
+   "hc_up": [
+    "Q8_0"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q8_0"
+   ],
+   "qkv_gate": [
+    "Q8_0"
+   ],
+   "attn": [
+    "Q8_0"
+   ],
+   "fused_narrow": {
+    "gate_up": [
+     "IQ2_XS",
+     "IQ4_NL"
+    ],
+    "edge_gate_up": [
+     "IQ2_S",
+     "IQ4_NL"
+    ],
+    "down_low_fraction": 0.25
+   }
+  },
+  {
+   "preset_prefixes": [
+    "Q1_",
+    "IQ1_",
+    "TQ1_"
+   ],
+   "gate_up": [
+    "IQ2_XXS"
+   ],
+   "down": [
+    "IQ2_XS"
+   ],
+   "shexp": [
+    "Q5_K"
+   ],
+   "hc_up": [
+    "Q4_K"
+   ],
+   "hc_inject": [
+    "Q8_0"
+   ],
+   "ssm_out": [
+    "Q4_K"
+   ],
+   "qkv_gate": [
+    "Q4_K"
+   ],
+   "attn": [
+    "Q5_K"
+   ]
+  }
+ ],
+ "rules": [
+  {
+   "layer_name": [
+    "ffn_gate_exps",
+    "ffn_up_exps",
+    "ffn_gate_up_exps",
+    "ffn_gate_chexps",
+    "ffn_up_chexps"
+   ],
+   "rank": 3,
+   "routed_role": "gate_up"
+  },
+  {
+   "layer_name": [
+    "ffn_down_exps",
+    "ffn_down_chexps"
+   ],
+   "rank": 3,
+   "routed_role": "down",
+   "edge_types": {
+    "Q2_0": "IQ4_NL"
+   }
+  },
+  {
+   "layer_name": [
+    "ffn_gate_shexp",
+    "ffn_up_shexp",
+    "ffn_down_shexp"
+   ],
+   "rank": 2,
+   "routed_role": "shexp"
+  },
+  {
+   "layer_name": [
+    "hc_attn_up",
+    "hc_ffn_up"
+   ],
+   "rank": 2,
+   "routed_role": "hc_up"
+  },
+  {
+   "layer_name": [
+    "hc_attn_down_inject",
+    "hc_ffn_down_inject"
+   ],
+   "rank": 2,
+   "routed_role": "hc_inject"
+  },
+  {
+   "layer_name": [
+    "ssm_out"
+   ],
+   "rank": 2,
+   "routed_role": "ssm_out"
+  },
+  {
+   "layer_name": [
+    "attn_qkv_gate"
+   ],
+   "rank": 2,
+   "routed_role": "qkv_gate"
+  },
+  {
+   "layer_name": [
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_output"
+   ],
+   "rank": 2,
+   "routed_role": "attn"
+  },
+  {
+   "layer_name": [
+    "hc_attn_inject",
+    "hc_ffn_inject",
+    "ple_conv1d",
+    "ple_key",
+    "ple_value"
+   ],
+   "rank": 2,
+   "preserve": true
+  }
+ ]
+}

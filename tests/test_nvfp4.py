@@ -22,7 +22,12 @@ class NVFP4Tests(unittest.TestCase):
         namespace = dict(json=json, re=re, shlex=shlex, quant_substitutions={})
         tree = ast.parse((SCRIPTS / 'tensor_list_builder.py').read_text())
         functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
-        exec(compile(ast.Module(body=functions, type_ignores=[]), 'builder', 'exec'), namespace)
+        constants = [
+            n for n in tree.body if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id in {'QUANT_MODES', 'MIXED_QUANT_MODES'}
+                    for t in n.targets)
+        ]
+        exec(compile(ast.Module(body=functions + constants, type_ignores=[]), 'builder', 'exec'), namespace)
         namespace['get_current_quant_types'] = lambda _: ({
             'blk.0.ffn_up': 'BF16 (30)',
             'blk.0.ffn_down_exps': 'BF16 (30)',

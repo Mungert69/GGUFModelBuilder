@@ -53,7 +53,7 @@ import subprocess
 import argparse
 import urllib.request
 from update_readme import update_readme  # Importing the update_readme function
-from tensor_list_builder import is_low_bit_preset, process_quantization
+from tensor_list_builder import MIXED_QUANT_MODES, QUANT_MODES, is_low_bit_preset, process_quantization
 import shutil
 from huggingface_hub import HfApi, login
 from dotenv import load_dotenv
@@ -575,12 +575,86 @@ def download_imatrix(input_dir, company_name, model_name, force_new=False, input
     
     return imatrix_file
 
-def create_repo_if_not_exists(repo_id, api_token):
-    """Check if the repository exists, and create it if it doesn't (as private)."""
+GENERATED_README_MARKER = "<!--Begin Original Model Card-->"
+
+
+def ensure_source_readme(output_dir, model_id):
+    """Fetch the upstream model card when conversion was skipped.
+
+    A pre-existing BF16 GGUF (recovery, resume, or a rerun) bypasses
+    ``download_convert.py``, which is what normally copies the source README
+    into the working directory. ``update_readme`` needs that card as its base.
+
+    A card that already contains the generated-model marker is refreshed from
+    upstream: ``update_readme`` inserts its sections before the original card,
+    so reusing an already-generated file would duplicate them.
+    """
+    readme_path = os.path.join(output_dir, "README.md")
+    if not model_id:
+        return readme_path
+    if os.path.exists(readme_path):
+        with open(readme_path, "r", errors="replace") as handle:
+            if GENERATED_README_MARKER not in handle.read():
+                return readme_path
+    url = f"https://huggingface.co/{model_id}/raw/main/README.md"
+    headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
+    try:
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=60) as response:
+            content = response.read()
+        if content:
+            with open(readme_path, "wb") as handle:
+                handle.write(content)
+            print(f"Downloaded source README for {model_id}")
+    except Exception as e:
+        print(f"⚠ Could not fetch source README for {model_id}: {e}")
+    return readme_path
+
+
+def set_repo_visibility(repo_id, private, api_token):
+    """Switch repository visibility across huggingface_hub versions.
+
+    ``update_repo_visibility`` was replaced by ``update_repo_settings`` in
+    huggingface_hub 2.x; support both so publishing works on either.
+    """
+    api = HfApi()
+    if hasattr(api, "update_repo_settings"):
+        api.update_repo_settings(repo_id=repo_id, private=private, token=api_token)
+    else:
+        api.update_repo_visibility(repo_id=repo_id, private=private, token=api_token)
+
+
+def resolve_visibility(private, publish):
+    """Return the repository visibility a run must end with.
+
+    Publishing is opt-in. Without an explicit ``--publish`` the repository stays
+    (or is created) private, so a default run can never make files public.
+    """
+    if private and publish:
+        raise ValueError("--private and --publish are mutually exclusive")
+    return "public" if publish else "private"
+
+
+def create_repo_if_not_exists(repo_id, api_token, private=False):
+    """Check if the repository exists, and create it if it doesn't.
+
+    Prints the repository's actual visibility and warns if a private run targets
+    an existing public repository, so uploads are never silently public.
+    """
     api = HfApi()
     try:
-        api.create_repo(repo_id, exist_ok=True, private=False, token=api_token)
-        print(f"Repository {repo_id} is ready (private).")
+        api.create_repo(repo_id, exist_ok=True, private=private, token=api_token)
+        try:
+            info = api.repo_info(repo_id, token=api_token)
+            actual_private = bool(getattr(info, "private", False))
+        except Exception:
+            actual_private = None
+        if actual_private is None:
+            print(f"Repository {repo_id} is ready (visibility unknown).")
+        elif private and not actual_private:
+            print(f"⚠ Repository {repo_id} already exists as PUBLIC; uploaded files will be public.")
+        else:
+            print(f"Repository {repo_id} is ready ({'private' if actual_private else 'public'}).")
         return True
     except Exception as e:
         print(f"Error creating repository: {e}")
@@ -604,6 +678,7 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
         precision_override=precision_override,
         quant_mode=quant_mode,
         native_source=native_source,
+        imatrix_file=use_imatrix,
     )
     print(f"is_moe is {is_moe} using tensor args : {tensor_args}")
 
@@ -645,7 +720,7 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
                 gguf_file=model_path, quant_rules_file=quant_rules_path,
                 target_type=quant_type, is_moe=is_moe,
                 precision_override=precision_override, native_types=native_types, quant_mode=quant_mode,
-                native_source=native_source)
+                native_source=native_source, imatrix_file=use_imatrix)
         command.extend(shlex.split(effective_tensor_args))
         command.extend([model_path, temp_output, cli_quant_type])
         command.append(str(threads))
@@ -707,29 +782,70 @@ def quantize_with_fallback(model_path, output_path, quant_type, tensor_type=None
         pass
     return False
 
-def quantize_model(input_model, company_name, base_name, allow_requantize=False, is_moe=False, resume_quant=None, force_new_imatrix=False, quant_mode="normal", native_source=False):
-    """Quantize the model and upload files following HF standards, with progress tracking."""
+def select_quant_configs(all_configs, quants):
+    """Return the explicitly requested quant configs, preserving config order.
+
+    Explicit names bypass the model-size heuristic so low-bit presets can be
+    forced even when they are normally considered too aggressive for a model.
+    Raises ValueError for unknown names or an empty selection.
+    """
+    if not quants:
+        return list(all_configs)
+    wanted = [q.strip().lower() for q in quants if q and q.strip()]
+    names = [cfg[0].lower() for cfg in all_configs]
+    unknown = [q for q in wanted if q not in names]
+    if unknown:
+        raise ValueError(f"Unknown quant(s) {unknown}; available: {names}")
+    wanted_set = set(wanted)
+    selected = [cfg for cfg in all_configs if cfg[0].lower() in wanted_set]
+    if not selected:
+        raise ValueError("--quants selected no quantization configs")
+    return selected
+
+
+def select_mixed_configs(all_configs, quants):
+    """Preset selection for a mixed-precision run.
+
+    Without explicit names, only low-bit presets run (the UD profiles apply
+    there). With ``--quants``, any configured preset may be requested; the
+    shared floor rules still apply to it.
+    """
+    usable = [
+        (suffix, quant_type, output_type, embed_type, True, use_pure)
+        for suffix, quant_type, output_type, embed_type, _, use_pure in all_configs
+    ]
+    if quants:
+        return select_quant_configs(usable, quants)
+    return [cfg for cfg in usable if is_low_bit_preset(cfg[1])]
+
+
+def quantize_model(input_model, company_name, base_name, allow_requantize=False, is_moe=False, resume_quant=None, force_new_imatrix=False, quant_mode="normal", native_source=False, no_upload=False, private=False, publish=False, quants=None):
+    """Quantize the model and upload files following HF standards, with progress tracking.
+
+    When no_upload is True, quantization runs fully locally: no repository is
+    created, nothing is uploaded, and completed quants/imatrix are kept on disk.
+    The repository is created private and left private unless ``publish`` is set;
+    publishing is always an explicit opt-in.
+    When quants is set, only the named quantization configs are produced.
+    """
     # Setup paths and directories
     input_dir = os.path.dirname(input_model)
     output_dir = input_dir
     model_id = f"{company_name}/{base_name}" if company_name else base_name
-    mixed_mode = quant_mode == "moe-mixed"
+    mixed_mode = quant_mode in MIXED_QUANT_MODES
     if native_source and not mixed_mode:
-        raise ValueError("--native-source requires --quant-mode moe-mixed")
+        raise ValueError("--native-source requires --quant-mode moe-mixed or mixed-v2")
     if not os.path.isfile(input_model):
         raise FileNotFoundError(f"Input GGUF not found: {input_model}")
     if mixed_mode:
         if not is_moe:
             raise ValueError("MoE mixed precision requires a Mixture of Experts model")
-        # Use the configured low-bit presets directly. Normal model-size filtering
-        # estimates per-expert size, which is not the budget used by this mode.
-        filtered_configs = [
-            (suffix, quant_type, output_type, embed_type, True, use_pure)
-            for suffix, quant_type, output_type, embed_type, _, use_pure in QUANT_CONFIGS
-            if is_low_bit_preset(quant_type)
-        ]
+        # Default mixed runs stay on low-bit presets. An explicit --quants may
+        # name a higher preset (Q4_0, Q5_0, ...): it still gets the shared floor
+        # rules, while the routed per-expert profiles only apply where defined.
+        filtered_configs = select_mixed_configs(QUANT_CONFIGS, quants)
         if not filtered_configs:
-            raise ValueError("MoE mixed precision requires a low-bit preset in quant_configs.json")
+            raise ValueError("MoE mixed precision requires at least one preset in quant_configs.json")
         if native_source:
             # Validate the input before generating the importance matrix.
             process_quantization(input_model, quant_rules_path, filtered_configs[0][1],
@@ -747,14 +863,22 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
 
     os.makedirs(output_dir, exist_ok=True)
 
-    if not mixed_mode:
+    if quants:
+        # Explicit selection wins over the size heuristic: the user asked for
+        # these quants, so produce them even if they are normally considered
+        # "too aggressive" for the model's effective size.
+        if not mixed_mode:
+            filtered_configs = select_quant_configs(QUANT_CONFIGS, quants)
+        print(f"🎯 Restricted to requested quant(s): {', '.join(cfg[0] for cfg in filtered_configs)}")
+    elif not mixed_mode:
         filtered_configs = filter_quant_configs(base_name, QUANT_CONFIGS, model_id=model_id)
+
     print(f"🏗 Selected {len(filtered_configs)} quantizations for {base_name}")
 
     # Progress tracking: determine where to resume
     # Keep resume markers separate even though both modes publish the same paths.
     # Old mixed markers refer to suffixed files and must be rebuilt too.
-    progress_prefix = "moe-mixed:native:" if native_source else "moe-mixed:" if mixed_mode else ""
+    progress_prefix = f"{quant_mode}:native:" if native_source else f"{quant_mode}:" if mixed_mode else ""
     quant_names = [progress_prefix + cfg[0] for cfg in filtered_configs]
     start_idx = 0
     # Ignore "imatrix" as a valid resume_quant
@@ -771,6 +895,11 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
     repo_created = False
     # Track if we've created any IQ1/IQ2 files
     has_iq1_iq2_files = False
+    # Track per-quant results so the pipeline never reports success for a run
+    # that produced nothing or silently dropped a requested quant.
+    succeeded_quants = []
+    failed_quants = []
+    failed_uploads = []
 
     # Process each quantization config, resuming if needed
     print(f"[DEBUG] quantize_model: model_id={company_name}/{base_name}, quant_names={quant_names}, start_idx={start_idx}")
@@ -808,17 +937,21 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                 if mixed_mode:
                     raise RuntimeError(f"Quantization failed for {suffix}")
                 print(f"[DEBUG] Quantization failed for {suffix}")
+                failed_quants.append(suffix)
                 continue
 
             print(f"Successfully created {output_file} in {output_dir}")
+            succeeded_quants.append(suffix)
 
             # Check if this is an IQ1/IQ2 file
             if not has_iq1_iq2_files and any(quant_type.startswith(prefix) for prefix in ['IQ1', 'IQ2']):
                 has_iq1_iq2_files = True
 
             # Create repo on first successful quantization
-            if not repo_created:
-                if create_repo_if_not_exists(repo_id, api_token):
+            if not no_upload and not repo_created:
+                if create_repo_if_not_exists(
+                    repo_id, api_token, private=(resolve_visibility(private, publish) == "private")
+                ):
                     repo_created = True
                 else:
                     if mixed_mode:
@@ -827,7 +960,9 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                     break
 
             # Handle file upload with standardized large file support
-            if repo_created:
+            if no_upload:
+                print(f"Skipping upload of {output_file} (--no-upload); keeping local file.")
+            elif repo_created:
                 # Pass the suffix (name) as the folder name
                 if upload_large_file(output_path, repo_id, suffix):
                     print(f"Uploaded {output_file} successfully.")
@@ -840,6 +975,7 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                     if mixed_mode:
                         raise RuntimeError(f"Failed to upload {output_file}. The local file was kept.")
                     print(f"Failed to upload {output_file}. Keeping local file.")
+                    failed_uploads.append(output_file)
 
             # Update quant progress in Redis after each successful quant
             catalog.set_quant_progress(f"{company_name}/{base_name}", quant_names[idx])
@@ -856,6 +992,7 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
         except Exception as e:
             print(f"❌ Exception during quantization for {suffix}: {e}")
             traceback.print_exc()
+            failed_quants.append(suffix)
             # Log error to model catalog (in-memory and Redis)
             model_id = f"{company_name}/{base_name}"
             model_entry = catalog.get_model(model_id)
@@ -870,8 +1007,13 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
                 raise
             continue
 
-    # Upload imatrix file if repository was created
-    if os.path.exists(imatrix_file) and repo_created:
+    # Upload imatrix file only when a real repository exists.
+    imatrix_uploaded = True
+    if no_upload:
+        print("Skipping imatrix/README upload and repo visibility update (--no-upload).")
+    elif not repo_created:
+        print("Skipping imatrix upload: no repository was created.")
+    elif os.path.exists(imatrix_file):
         # Use "imatrix" as the folder name
         if upload_large_file(imatrix_file, repo_id, "imatrix"):
             print(f"Uploaded {os.path.basename(imatrix_file)} successfully.")
@@ -881,23 +1023,64 @@ def quantize_model(input_model, company_name, base_name, allow_requantize=False,
             except Exception as e:
                 print(f"Warning: Could not delete {imatrix_file}: {e}")
         else:
+            imatrix_uploaded = False
             print(f"Failed to upload {os.path.basename(imatrix_file)}. Keeping local file.")
 
-    # Update README after all files are processed
-    try:
-        print("\n📝 Updating README.md...")
-        update_readme(input_dir, base_name, add_iquant_txt=has_iq1_iq2_files)
-        readme_path = os.path.join(output_dir, "README.md")
-        upload_large_file(readme_path, repo_id, "readme")
-        # If everything succeeded, set repo to public
+    # Update README after all files are processed, but only for a repo that
+    # actually exists. Otherwise the upload would 404 and publish a README that
+    # claims files the repo does not contain.
+    readme_uploaded = True
+    if no_upload or not repo_created:
+        if not no_upload:
+            print("Skipping README upload: no repository was created.")
+    else:
         try:
-            print(f"Setting repository {repo_id} to public...")
-            api.update_repo_visibility(repo_id=repo_id, private=False, token=api_token)
-            print(f"Repository {repo_id} is now public.")
+            print("\n📝 Updating README.md...")
+            ensure_source_readme(output_dir, f"{company_name}/{base_name}")
+            update_readme(input_dir, base_name, add_iquant_txt=has_iq1_iq2_files)
+            readme_path = os.path.join(output_dir, "README.md")
+            readme_uploaded = bool(upload_large_file(readme_path, repo_id, "readme"))
+            if not readme_uploaded:
+                print("⚠ Failed to upload README.md.")
+            # If everything succeeded, publish the repo unless it is
+            # intentionally kept private for review.
+            elif resolve_visibility(private, publish) == "private":
+                print(f"Keeping repository {repo_id} private; pass --publish to make it public.")
+            else:
+                try:
+                    print(f"Setting repository {repo_id} to public...")
+                    set_repo_visibility(repo_id, private=False, api_token=api_token)
+                    print(f"Repository {repo_id} is now public.")
+                except Exception as e:
+                    print(f"⚠ Failed to set repository public: {e}")
         except Exception as e:
-            print(f"⚠ Failed to set repository public: {e}")
-    except Exception as e:
-        print(f"⚠ Failed to update README: {e}")
+            readme_uploaded = False
+            print(f"⚠ Failed to update README: {e}")
+
+    # A run only counts as successful if it produced at least one quant and no
+    # quant (or required upload) failed. Partial results must be retried, not
+    # published and deleted.
+    problems = []
+    if not succeeded_quants:
+        problems.append("no quantization succeeded")
+    if failed_quants:
+        problems.append(f"failed quant(s): {', '.join(failed_quants)}")
+    if failed_uploads:
+        problems.append(f"failed upload(s): {', '.join(failed_uploads)}")
+    if not no_upload:
+        if not repo_created:
+            problems.append("no repository was created")
+        if not imatrix_uploaded:
+            problems.append("imatrix upload failed")
+        if not readme_uploaded:
+            problems.append("README upload failed")
+
+    if problems:
+        print(f"\n❌ Quantization run incomplete: {'; '.join(problems)}")
+        return False
+
+    print(f"\n✅ Quantization complete: {', '.join(succeeded_quants)}")
+    return True
 
 def main():
     global threads
@@ -905,12 +1088,16 @@ def main():
     parser.add_argument("model_id", help="Full Hugging Face model ID (e.g., 'company/model')")
     parser.add_argument("--allow-requantize", action="store_true", help="Allow requantization of already quantized models")
     parser.add_argument("--is_moe", action="store_true", help="The model is a MOE model")
-    parser.add_argument("--quant-mode", choices=("normal", "moe-mixed"), default="normal",
-                        help="Set the low-bit tensor precision policy")
-    parser.add_argument("--native-source", action="store_true", help="Use the local native-source GGUF for moe-mixed")
-    parser.add_argument("--resume_quant", type=str, default=None, help="Resume after this completed quant (mixed markers start with moe-mixed: or moe-mixed:native:)")
+    parser.add_argument("--quant-mode", choices=tuple(QUANT_MODES), default="normal",
+                        help="Set the tensor precision policy (mixed-v2 = Unsloth-UD approximation)")
+    parser.add_argument("--native-source", action="store_true", help="Use the local native-source GGUF for a mixed-precision mode")
+    parser.add_argument("--resume_quant", type=str, default=None, help="Resume after this completed quant (mixed markers start with <quant-mode>: or <quant-mode>:native:)")
     parser.add_argument("--force-new-imatrix", action="store_true", help="Generate a new imatrix locally instead of using a cached or downloaded one")
     parser.add_argument("--threads", type=int, default=None, help="Number of threads to use (default: half of CPU cores)")
+    parser.add_argument("--no-upload", action="store_true", help="Keep everything local: do not create a repo or upload any files")
+    parser.add_argument("--private", action="store_true", help="Keep the repo private (default; conflicts with --publish)")
+    parser.add_argument("--publish", action="store_true", help="Make the repo public after a fully successful run (opt-in)")
+    parser.add_argument("--quants", default=None, help="Comma-separated quant names to produce (e.g. iq2_xs,iq2_m)")
 
     args = parser.parse_args()
 
@@ -924,11 +1111,18 @@ def main():
         print("Error: Model ID must be in the format 'company_name/model_name'.")
         exit(1)
 
+    # Fail before any work if the visibility request is contradictory.
+    try:
+        resolve_visibility(args.private, args.publish)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        raise SystemExit(2)
+
     company_name, model_name = args.model_id.split("/", 1)
     model_dir = os.path.join(base_dir, model_name)
     allow_requantize = args.allow_requantize
     source_suffix = "native-source" if args.native_source else "bf16"
-    quantize_model(
+    succeeded = quantize_model(
         os.path.join(model_dir, f"{model_name}-{source_suffix}.gguf"),
         company_name,
         model_name,
@@ -938,7 +1132,13 @@ def main():
         args.force_new_imatrix,
         quant_mode=args.quant_mode,
         native_source=args.native_source,
+        no_upload=args.no_upload,
+        private=args.private,
+        publish=args.publish,
+        quants=args.quants.split(",") if args.quants else None,
     )
+    if not succeeded:
+        raise SystemExit(1)
 
 if __name__ == "__main__":
     main()

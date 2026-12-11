@@ -84,6 +84,32 @@ quant_substitutions = {
 
 GGUF_TENSOR_INFO_TIMEOUT = int(os.getenv("GGUF_TENSOR_INFO_TIMEOUT", "300"))
 
+# Quant modes select the rule files applied by process_quantization.
+# "normal" and "moe-mixed" keep their historical rule files; "mixed-v2"
+# activates the Unsloth-UD approximation rule set.
+QUANT_MODES = {
+    "normal": {},
+    "moe-mixed": {"moe_rules": "quant_rules_moe_mixed.json"},
+    "mixed-v2": {
+        "shared_rules": "quant_rules_mixed_v2.json",
+        "moe_rules": "quant_rules_moe_mixed_v2.json",
+    },
+}
+MIXED_QUANT_MODES = frozenset({"moe-mixed", "mixed-v2"})
+
+
+def quant_mode_rule_files(quant_mode: str) -> tuple:
+    """Return (shared rules file, MoE profile file) for a quant mode.
+
+    A ``None`` shared file means the caller-supplied ``quant_rules_file`` is
+    used, which keeps existing modes unchanged.
+    """
+    if quant_mode not in QUANT_MODES:
+        raise ValueError(f"Unknown quant mode: {quant_mode}")
+    mode = QUANT_MODES[quant_mode]
+    return mode.get("shared_rules"), mode.get("moe_rules", "quant_rules_moe_mixed.json")
+
+
 def extract_layer_order(name: str) -> int:
     """
     Extract layer order from tensor name
@@ -478,7 +504,92 @@ def moe_mixed_tensor_type(rule, shape, source_type, routed_types, block_sizes, n
     return compatible
 
 
-def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str, is_moe: bool = False, precision_override: str = None, native_types: dict = None, quant_mode: str = "normal", native_source: bool = False):
+def imatrix_entry_sizes(imatrix_file: str) -> dict:
+    """Return ``{tensor_name: value_count}`` for the importance matrix.
+
+    llama-quantize requires each entry to hold ``ne[0] * ne[2] * ne[3]`` values
+    and aborts when a matrix was generated for a different tensor layout.
+    """
+    import gguf
+
+    reader = gguf.GGUFReader(imatrix_file)
+    sizes = {}
+    for tensor in reader.tensors:
+        for suffix in (".in_sum2", ".in_sum"):
+            if tensor.name.endswith(suffix):
+                name = tensor.name[: -len(suffix)]
+                sizes.setdefault(name, int(np.prod(tensor.shape)))
+                break
+    return sizes
+
+
+def imatrix_tensor_names(imatrix_file: str) -> set:
+    """Return the tensor names covered by an importance-matrix GGUF.
+
+    Entries are stored as ``<tensor>.weight.{in_sum,in_sum2,counts,stats}``; the
+    set is normalised to the cleaned tensor names used by the rule engine.
+    """
+    return {
+        name[: -len(".weight")] if name.endswith(".weight") else name
+        for name in imatrix_entry_sizes(imatrix_file)
+    }
+
+
+# llama-quantize refuses these types unless the tensor has imatrix coverage
+# (see tensor_requires_imatrix in llama.cpp/src/llama-quant.cpp).
+IMATRIX_REQUIRED_QUANTS = frozenset(
+    {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS"}
+)
+
+
+def force_safe_types_without_imatrix(quant_suggestions, imatrix_names, fallback="Q8_0"):
+    """Downgrade imatrix-dependent types for tensors the matrix does not cover.
+
+    Returns ``(suggestions, adjusted)`` where ``adjusted`` lists the tensors that
+    were changed. Token embeddings and output tensors are exempt in llama.cpp,
+    but they never receive these types here, so no special case is needed.
+    """
+    result = []
+    adjusted = []
+    for name, quant, reason in quant_suggestions:
+        if quant in IMATRIX_REQUIRED_QUANTS and name not in imatrix_names:
+            result.append((name, fallback, f"{reason}; no imatrix data for {quant}"))
+            adjusted.append(name)
+        else:
+            result.append((name, quant, reason))
+    return result, adjusted
+
+
+def preserve_incompatible_imatrix_tensors(quant_suggestions, entry_sizes, current_quants, weight_shapes):
+    """Keep the source type when the matrix was built for another tensor layout.
+
+    llama-quantize throws when an entry's value count differs from
+    ``ne[0] * ne[2] * ne[3]`` (see llama-quant.cpp). Copying the tensor instead
+    of converting it skips the lookup, so the run continues with the exact
+    source values. Returns ``(suggestions, preserved_names)``.
+    """
+    result = []
+    preserved = []
+    for name, quant, reason in quant_suggestions:
+        source = current_quants.get(name, "").split(" (", 1)[0]
+        shape = weight_shapes.get(name)
+        expected = None
+        if shape:
+            expected = int(shape[0])
+            for dim in list(shape)[2:4]:
+                expected *= int(dim)
+        actual = entry_sizes.get(name)
+        if actual is None:
+            actual = entry_sizes.get(name + ".weight")
+        if source and actual is not None and expected is not None and actual != expected and quant != source:
+            result.append((name, source, f"{reason}; imatrix size {actual} != {expected}, keeping {source}"))
+            preserved.append(name)
+        else:
+            result.append((name, quant, reason))
+    return result, preserved
+
+
+def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str, is_moe: bool = False, precision_override: str = None, native_types: dict = None, quant_mode: str = "normal", native_source: bool = False, imatrix_file: str = None):
     """
     Process quantization for a model based on JSON rules
     
@@ -489,13 +600,18 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
         is_moe (bool): Whether this is a Mixture of Experts model
     """
     # Load quantization rules
+    shared_rules_file, moe_rules_file = quant_mode_rule_files(quant_mode)
+    if shared_rules_file:
+        quant_rules_file = Path(__file__).with_name(shared_rules_file)
+    mixed_mode = quant_mode in MIXED_QUANT_MODES
+
     with open(quant_rules_file, 'r') as f:
         quant_rules = json.load(f).get('rules', [])
     
     # Get current quantization types and max layer order
     if native_source:
-        if quant_mode != "moe-mixed" or not is_low_bit_preset(target_type):
-            raise ValueError("Native MoE input requires a low-bit moe-mixed preset")
+        if not mixed_mode or not is_low_bit_preset(target_type):
+            raise ValueError("Native MoE input requires a low-bit mixed-precision preset (moe-mixed or mixed-v2)")
         from native_moe_source import native_source_metadata
         architecture, current_quants, weight_shapes = native_source_metadata(gguf_file)
         max_layer_order = max(map(extract_layer_order, current_quants), default=-1)
@@ -509,10 +625,10 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
 
     mixed_rules = {}
     packed_experts = set()
-    if quant_mode == "moe-mixed" and is_low_bit_preset(target_type):
+    if mixed_mode and is_low_bit_preset(target_type):
         if not is_moe:
             raise ValueError("MoE mixed precision requires a Mixture of Experts model")
-        with Path(__file__).with_name("quant_rules_moe_mixed.json").open() as f:
+        with Path(__file__).with_name(moe_rules_file).open() as f:
             mixed_config = json.load(f)
         routed_types = next(
             profile for profile in mixed_config["routed_types"]
@@ -657,6 +773,32 @@ def process_quantization(gguf_file: str, quant_rules_file: str, target_type: str
 
     quant_suggestions.sort(key=layer_sort_key)
 
+    if imatrix_file:
+        entry_sizes = imatrix_entry_sizes(imatrix_file)
+        covered = {
+            name[: -len(".weight")] if name.endswith(".weight") else name
+            for name in entry_sizes
+        }
+        quant_suggestions, adjusted = force_safe_types_without_imatrix(quant_suggestions, covered)
+        quant_suggestions, preserved = preserve_incompatible_imatrix_tensors(
+            quant_suggestions, entry_sizes, current_quants, weight_shapes
+        )
+        if adjusted:
+            print(
+                f"⚠ {len(adjusted)} tensor(s) lack importance-matrix data; "
+                f"using Q8_0 instead of an imatrix-dependent type"
+            )
+            if len(adjusted) <= 20:
+                print("  " + ", ".join(adjusted))
+            else:
+                print("  " + ", ".join(adjusted[:20]) + f", ... (+{len(adjusted) - 20} more)")
+        if preserved:
+            print(
+                f"⚠ {len(preserved)} tensor(s) have an incompatible importance-matrix shape; "
+                f"keeping the source type instead of converting"
+            )
+            print("  " + ", ".join(preserved[:20]))
+
     # Print results
     print("\n=== Quantization Suggestions ===")
     #for name, quant, reason in quant_suggestions:
@@ -684,8 +826,8 @@ def main():
     parser.add_argument("target_type", help="Target quantization type")
     parser.add_argument("--moe", action="store_true", 
                         help="Indicate if this is a Mixture of Experts model")
-    parser.add_argument("--quant-mode", choices=("normal", "moe-mixed"), default="normal",
-                        help="Set the low-bit tensor precision policy")
+    parser.add_argument("--quant-mode", choices=tuple(QUANT_MODES), default="normal",
+                        help="Set the tensor precision policy (mixed-v2 = Unsloth-UD approximation)")
     parser.add_argument("--native-source", action="store_true", help="Plan from a GGUF with native packed experts")
     
     args = parser.parse_args()

@@ -5,6 +5,97 @@ not the original Hugging Face module names. Rules select precision; llama.cpp
 still decides whether a tensor is eligible and whether its shape supports it.
 Generated tensor expressions are escaped and anchored to avoid prefix matches.
 
+## Run controls
+
+Both entry points accept these flags; `model_converter.py` forwards them to
+`make_files.py`.
+
+- `--quants iq2_xs,iq2_xxs` produces only the named presets. An explicit name
+  bypasses the model-size heuristic, so a low-bit preset that would normally be
+  skipped as "too aggressive" can still be forced. Names are validated against
+  `quant_configs.json`.
+- `--private` keeps the repository private. This is now the default, so a run
+  never changes visibility unless asked to.
+- `--publish` explicitly makes the repository public after a fully successful
+  run. It conflicts with `--private`. Nothing is published without it.
+- `--no-upload` keeps everything local: no repository is created, no files are
+  uploaded, and completed quants and the importance matrix stay on disk.
+
+```bash
+# Two high-compression quants, private repo, Qwen4-UD-style rules, for review
+python model_converter.py --single owner/model --quant-mode mixed-v2 --private --quants iq2_xs,iq2_xxs
+
+# Fully local smoke test
+python model_converter.py --single owner/model --quant-mode mixed-v2 --no-upload --quants iq2_xs
+
+# Only after review: publish an existing private repository
+python model_converter.py --single owner/model --quant-mode mixed-v2 --publish --quants iq2_xs,iq2_xxs
+```
+
+### Higher presets in mixed mode
+
+Without `--quants`, a mixed-v2 run stays on low-bit presets, where the Unsloth-UD
+per-expert profiles are defined. An explicit `--quants` may name any configured
+preset (for example `q4_0,q5_0`); those runs still receive the shared floor
+rules, while routed experts keep the preset's own type.
+
+The floors follow the K-quant treatment:
+
+| preset | per-layer / token embedding | SSM, hyperconnection, attention |
+|---|---|---|
+| `q4_0`, `q4_1` | IQ4_NL | Q8_0 |
+| `q5_0`, `q5_1` | Q5_1 (PLE) / Q6_K (token) | Q8_0 |
+| `q4_k*` | IQ4_NL | Q8_0 |
+| `q5_k*` | Q5_1 / Q6_K | Q8_0 |
+
+`blk.40.*` stays Q4_K, `ple_conv1d`/`ple_key`/`ple_value` stay BF16, and
+`ssm_beta_alpha` stays F32 in every preset.
+
+## Importance-matrix coverage
+
+`IQ1_*`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S` and `IQ3_XXS` require per-tensor
+statistics from the importance matrix. When a downloaded matrix does not cover a
+tensor, `llama-quantize` aborts *after* hours of work
+(`Missing importance matrix for tensor ... in a very low-bit quantization`).
+
+Two protections apply:
+
+- A rule forces the model's nextn/MTP block (`blk.40.*`) to `Q4_K` in
+  `quant_rules.json` and `quant_rules_mixed_v2.json`. The published matrix for
+  Qwen4-35B-A3B covers 633 tensors but none of `blk.40`.
+- `process_quantization` receives the matrix path and downgrades any remaining
+  tensor whose suggested type needs statistics the matrix lacks. The run prints
+  each adjustment instead of failing at the last tensor.
+- An entry can exist but describe a different tensor layout. `llama-quantize`
+  then aborts (`imatrix size N is different from tensor size M`). The converter
+  compares each entry against `ne[0] * ne[2] * ne[3]` and keeps the source type
+  for that tensor instead of converting it; `ple_conv1d` on Qwen4 is this case,
+  so it stays BF16 (the rule also keeps it at source precision).
+
+## Failure handling
+
+A run only reports success when at least one quant was produced and nothing
+failed. Failed quants, a missing repository, or a failed imatrix/README upload
+make `make_files.py` exit nonzero, so the catalog keeps the model resumable
+instead of marking it converted and deleting the working files.
+
+`upload-files.py` never removes the model directory and never wipes the shared
+Hugging Face cache. It deletes a file locally only after that file's own upload
+succeeded (`--delete-uploaded`) and removes only this repository's cache entry
+(`--clean-repo-cache`). The BF16/native-source working GGUF is skipped: splitting
+it needs a 105 GiB buffer.
+
+## Merging split sources
+
+`merge_gguf_split.py` merges shard files with a streaming copy instead of the
+single-buffer approach in `llama-gguf-split --merge`, which aborts with
+`std::bad_alloc` when the largest tensor (38 GiB for Qwen4's per-layer
+embedding) exceeds available RAM.
+
+```bash
+python merge_gguf_split.py model-00001-of-00004.gguf model-bf16.gguf --verify
+```
+
 ## MoE mixed precision
 
 Select the mode for one MoE conversion with
@@ -50,6 +141,43 @@ needs no separate scales or the architecture supports those scales on the new
 type. The scaled requantization path is enabled for Inkling. Companion scale
 tensors are checked against the source before upload. A locally generated
 importance matrix uses the native GGUF directly.
+
+## Unsloth-UD approximation
+
+`--quant-mode mixed-v2` is an opt-in policy for models quantized from a
+floating-point GGUF. It leaves `normal` and `moe-mixed` behaviour untouched and
+selects two dedicated files instead:
+
+- [`quant_rules_mixed_v2.json`](quant_rules_mixed_v2.json) for the shared rules,
+- [`quant_rules_moe_mixed_v2.json`](quant_rules_moe_mixed_v2.json)
+  for the low-bit MoE profiles.
+
+```bash
+python model_converter.py --single owner/model --quant-mode mixed-v2
+python make_files.py owner/model --is_moe --quant-mode mixed-v2
+```
+
+The mode builds the same low-bit preset list as `moe-mixed`, uses the same
+output filenames, requires `--single`, rejects `--mxfp4`, and supports
+`--native-source`. Differences from `moe-mixed`:
+
+- Router `ffn_gate_inp_shexp` stays F32 instead of Q8_0, and
+  `ssm_beta_alpha` uses Q8_0 instead of F32.
+- Shared experts, hyperconnection up/inject projections, SSM output, fused
+  `attn_qkv_gate`, and main attention get per-preset role floors instead of
+  static Q8_0 starts.
+- Embeddings follow the same split as Unsloth: `per_layer_token_embd` uses
+  IQ4_NL/Q5_1/Q8_0, `token_embd` uses IQ4_NL/Q6_K/Q8_0, `ple_key` and
+  `ple_value` stay BF16, and `ple_conv1d` stays F16.
+- Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS presets get the corresponding Q8_0 protection
+  for embeddings, SSM, attention, and the named projections from the shared
+  file when those presets are planned.
+
+`tests/qwen4_quant_harness/REPORT.md` compares the mode with
+`unsloth/Qwen4-35B-A3B-GGUF` UD quants: 65-99% fewer per-tensor type
+differences than `moe-mixed` (excluding UD-Q8_K_XL) with size ratios between
+0.96 and 1.07. Remaining differences are mostly Unsloth's per-layer expert
+bands, which the rule schema cannot express.
 
 ## Native precision floor
 

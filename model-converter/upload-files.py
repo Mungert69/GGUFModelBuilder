@@ -2,27 +2,23 @@
 """
 upload-files.py
 
-This script uploads all GGUF model files from a specified model directory to the Hugging Face Hub,
-using the correct quantization folder structure. After uploading, it cleans up the local model
-directory and the Hugging Face cache.
+Upload every GGUF model file in a model working directory to the matching
+quantization folder in the Hugging Face repo.
 
-Main Features:
-- Authenticates with Hugging Face using credentials from the environment.
-- Determines quantization type for each file using loaded quantization configs.
-- Uploads each file to the appropriate folder in the Hugging Face repo.
-- Cleans up the local model directory and Hugging Face cache after upload.
+Uploads are the only destructive-looking part of the old pipeline that is now
+strictly success-gated:
 
-Functions:
-    - get_quant_name(filename): Returns the quantization name for a given filename.
-    - main(): Parses arguments, uploads files, and performs cleanup.
+- the model directory is never removed;
+- a file is deleted locally only after its own upload reported success, and only
+  with ``--delete-uploaded``;
+- the Hugging Face cache is untouched unless ``--clean-repo-cache`` is given,
+  and then only this repository's cache entry is removed.
 
 Usage:
-    python upload-files.py <model_name>
+    python upload-files.py <model_name> [--skip-file NAME ...]
+                           [--delete-uploaded] [--clean-repo-cache]
 
-Arguments:
-    model_name: Base model name (e.g. watt-tool-70b).
-
-Exits with code 0 on success, 1 on failure.
+Exits 0 only when every file uploaded successfully, 1 otherwise.
 """
 
 from make_files import (
@@ -33,9 +29,10 @@ from make_files import (
 )
 from huggingface_hub import login
 from dotenv import load_dotenv
-import os
 import argparse
+import os
 import shutil
+import sys
 
 # Load environment and authenticate
 load_dotenv()
@@ -44,19 +41,11 @@ try:
     print("Authentication successful.")
 except Exception as e:
     print(f"Authentication failed: {e}")
-    exit()
+    sys.exit(1)
+
 
 def get_quant_name(filename):
-    """Returns the quantization name for a given filename.
-
-    This function inspects the filename and determines the quantization type based on known patterns.
-
-    Args:
-        filename: The name of the file to check.
-
-    Returns:
-        str or None: The quantization name if found, otherwise None.
-    """
+    """Return the repo folder for a file, or None when no rule matches."""
 
     for config in QUANT_CONFIGS:
         if f"-{config[0]}.gguf" in filename:
@@ -67,23 +56,15 @@ def get_quant_name(filename):
         return "bf16"
     return None
 
+
 def main():
-    """Uploads all GGUF model files from a specified directory to the Hugging Face Hub and performs cleanup.
-
-    This function parses command-line arguments, uploads each GGUF file to the appropriate quantization folder, and cleans up local directories and cache.
-
-    Returns:
-        None
-
-    Raises:
-        SystemExit: If the specified model directory does not exist.
-    """
     parser = argparse.ArgumentParser(description="Upload GGUF files")
     parser.add_argument("model_name", help="Base model name (e.g. watt-tool-70b)")
     parser.add_argument("--skip-file", action="append", default=[], help="Skip a working file by exact basename")
+    parser.add_argument("--delete-uploaded", action="store_true", help="Delete each file locally after it uploads successfully")
+    parser.add_argument("--clean-repo-cache", action="store_true", help="Remove this repository's Hugging Face cache if every upload succeeds")
     args = parser.parse_args()
 
-    # Load username from file
     with open(os.path.join(os.path.dirname(__file__), "username"), "r") as f:
         HF_USERNAME = f.read().strip()
     model_base = args.model_name
@@ -93,11 +74,13 @@ def main():
 
     if not os.path.exists(upload_dir):
         print(f"Error: Directory not found - {upload_dir}")
-        exit(1)
+        return 1
 
-    # Upload all files
-    for filename in os.listdir(upload_dir):
+    failures = []
+    uploaded = []
+    for filename in sorted(os.listdir(upload_dir)):
         if filename in args.skip_file:
+            print(f"⏭ Skipping {filename} (--skip-file)")
             continue
         filepath = os.path.join(upload_dir, filename)
         if not os.path.isfile(filepath):
@@ -105,25 +88,41 @@ def main():
 
         quant_name = get_quant_name(filename)
         print(f"\n⬆ Uploading {filename}...")
-        upload_large_file(filepath, repo_id, quant_name)
-
-    # Cleanup (identical to old version)
-    if os.path.exists(upload_dir):
         try:
-            print(f"\n🧹 Deleting {upload_dir}...")
-            shutil.rmtree(upload_dir)
+            ok = bool(upload_large_file(filepath, repo_id, quant_name))
         except Exception as e:
-            print(f"⚠ Cleanup failed: {e}")
+            print(f"❌ Error uploading {filename}: {e}")
+            ok = False
 
-    if os.path.exists(hf_cache_dir):
-        try:
-            print(f"🧹 Clearing Hugging Face cache...")
-            shutil.rmtree(hf_cache_dir)
-            os.makedirs(hf_cache_dir, exist_ok=True)
-        except Exception as e:
-            print(f"⚠ Cache cleanup failed: {e}")
+        if not ok:
+            failures.append(filename)
+            print(f"❌ Upload failed for {filename}; keeping the local file.")
+            continue
 
-    print("\n🎉 Upload and cleanup completed!")
+        uploaded.append(filename)
+        if args.delete_uploaded:
+            try:
+                os.remove(filepath)
+                print(f"🗑 Deleted {filename} after a successful upload.")
+            except Exception as e:
+                print(f"⚠ Could not delete {filepath}: {e}")
+
+    if args.clean_repo_cache and not failures:
+        cache_path = os.path.join(hf_cache_dir, f"models--{repo_id.replace('/', '--')}")
+        if os.path.isdir(cache_path):
+            try:
+                shutil.rmtree(cache_path)
+                print(f"🧹 Removed HF cache for {repo_id}")
+            except Exception as e:
+                print(f"⚠ Cache cleanup failed for {repo_id}: {e}")
+
+    print(f"\nUploaded {len(uploaded)} file(s); {len(failures)} failed.")
+    if failures:
+        print("Failed files kept locally: " + ", ".join(failures))
+        return 1
+    print("🎉 Upload completed!")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

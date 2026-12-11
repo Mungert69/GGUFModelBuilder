@@ -23,15 +23,17 @@ EXPECTED_SCRIPT_NAMES = {
     "add_new_enterprise_models.py",
     "auto_build_new_models.py",
     "build_llama.py",
-    "delete_models.py",
+    "delete_models_caution.py",
     "download_convert.py",
     "fix_missing_models.py",
     "get_gguf_tensor_info.py",
     "make_files.py",
     "mark_old_models_converted.py",
+    "merge_gguf_split.py",
     "model_converter.py",
     "native_moe_source.py",
     "recalc_model_sizes.py",
+    "requant_tensors.py",
     "reset_attempts.py",
     "run_all_from_json.py",
     "tensor_list_builder.py",
@@ -293,6 +295,14 @@ def _build_stub_modules(stub_dir: Path) -> None:
     _write_file(
         stub_dir / "tensor_list_builder.py",
         """
+        QUANT_MODES = {
+            "normal": {},
+            "moe-mixed": {"moe_rules": "quant_rules_moe_mixed.json"},
+            "mixed-v2": {"shared_rules": "quant_rules_mixed_v2.json",
+                        "moe_rules": "quant_rules_moe_mixed_v2.json"},
+        }
+        MIXED_QUANT_MODES = frozenset({"moe-mixed", "mixed-v2"})
+
         def is_low_bit_preset(*args, **kwargs):
             return True
 
@@ -455,7 +465,7 @@ class TestModelConverterScripts(unittest.TestCase):
             ("add_new_enterprise_models.py", [], "__main__", 1, "Usage: python add_new_enterprise_models.py"),
             ("auto_build_new_models.py", [], "__main__", 1, "Failed to load grammar"),
             ("build_llama.py", [], "__main__", 1, "llama.cpp directory not found"),
-            ("delete_models.py", [], "__main__", 0, "Done."),
+            ("delete_models_caution.py", [], "__main__", 0, "Done."),
             ("download_convert.py", [], "__main__", 1, "Hugging Face API token not found"),
             ("fix_missing_models.py", [], "__main__", 1, "Hugging Face API token not found"),
             ("get_gguf_tensor_info.py", [], "__main__", 2, "usage"),
@@ -507,6 +517,38 @@ class TestModelConverterScripts(unittest.TestCase):
             module.resolve_model_snapshot_dir(downloaded_files),
             "/home/mahadeva/.cache/huggingface/hub/models--google--gemma-4-31B-it/snapshots/abc123",
         )
+
+    def test_download_convert_snapshot_dir_prefers_current_revision(self):
+        script_path = SCRIPT_DIR / "download_convert.py"
+        spec = importlib.util.spec_from_file_location("download_convert_test_module_rev", script_path)
+        module = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(self.stub_dir))
+        try:
+            assert spec and spec.loader
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.pop(0)
+
+        # A repo that gained a new commit between runs: unchanged files are reused
+        # from the old snapshot while new files land in a fresh snapshot.
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshots = Path(tmp) / "models--x--y" / "snapshots"
+            old_dir = snapshots / "old123"
+            new_dir = snapshots / "new456"
+            old_file = old_dir / ".eval_results" / "scores.yaml"
+            new_file = new_dir / "tokenizer-compat" / "vocab.json"
+            old_file.parent.mkdir(parents=True)
+            new_file.parent.mkdir(parents=True)
+            old_file.write_text("{}")
+            new_file.write_text("{}")
+
+            downloaded_files = [str(old_file), str(new_file)]
+            self.assertEqual(
+                module.resolve_model_snapshot_dir(downloaded_files, revision="new456"),
+                str(new_dir),
+            )
+            # Without a revision the old behaviour still applies.
+            self.assertEqual(module.resolve_model_snapshot_dir(downloaded_files), str(snapshots))
 
 
 if __name__ == "__main__":

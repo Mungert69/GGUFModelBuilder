@@ -13,7 +13,8 @@ SCRIPTS = Path(__file__).resolve().parents[1] / 'model-converter'
 
 def load_policy():
     tree = ast.parse((SCRIPTS / 'tensor_list_builder.py').read_text())
-    names = {'iq_ladder', 'k1_ladder', 'k_ladder', 'iq_overflow_ladder', 'quant_substitutions'}
+    names = {'iq_ladder', 'k1_ladder', 'k_ladder', 'iq_overflow_ladder', 'quant_substitutions',
+             'QUANT_MODES', 'MIXED_QUANT_MODES'}
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) or
              (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in n.targets))]
     namespace = dict(json=json, re=re, shlex=shlex, Path=Path, __file__=str(SCRIPTS / 'tensor_list_builder.py'))
@@ -233,6 +234,46 @@ class QuantRuleCoverageTests(unittest.TestCase):
         source['blk.0.ffn_down_exps.scale'] = 'F32 (0)'
         with self.assertRaisesRegex(ValueError, 'no separate scales'):
             process('unused', rules, 'IQ1_M', True, quant_mode='moe-mixed')
+
+    def test_mixed_v2_mode_selects_its_own_rule_files(self):
+        namespace = load_policy()
+        shapes = {
+            f'blk.{block}.{role}': shape
+            for block in (0, 12, 23)
+            for role, shape in (
+                ('ffn_gate_exps', (2304, 640, 128)),
+                ('ffn_down_shexp', (640, 2304)),
+                ('attn_qkv_gate', (2304, 2304)),
+                ('attn_q', (2304, 3072)),
+                ('ssm_out', (2304, 2304)),
+            )
+        }
+        shapes.update({'ffn_gate_inp_shexp': (2304, 640), 'ssm_beta_alpha': (128,)})
+        namespace['get_current_quant_types'] = lambda _: (
+            dict.fromkeys(shapes, 'BF16 (30)'), 23, shapes)
+        rules = str(SCRIPTS / 'quant_rules.json')
+
+        def plan(mode):
+            args = shlex.split(namespace['process_quantization'](
+                'unused', rules, 'IQ2_XS', True, quant_mode=mode))
+            return dict(arg.rsplit('=', 1) for arg in args[1::2])
+
+        def kind(selected, name):
+            return selected['^' + re.escape(name) + r'(?:\.weight)?$']
+
+        mixed_v2 = plan('mixed-v2')
+        self.assertEqual(kind(mixed_v2, 'ffn_gate_inp_shexp'), 'F32')
+        self.assertEqual(kind(mixed_v2, 'ssm_beta_alpha'), 'Q8_0')
+        self.assertEqual(kind(mixed_v2, 'blk.0.ffn_gate_exps'), 'IQ3_XXS')
+        self.assertEqual(kind(mixed_v2, 'blk.12.ffn_gate_exps'), 'IQ2_XS')
+        self.assertEqual(kind(mixed_v2, 'blk.0.ffn_down_shexp'), 'Q8_0')
+        self.assertEqual(kind(mixed_v2, 'blk.0.attn_qkv_gate'), 'Q5_K')
+        self.assertEqual(kind(mixed_v2, 'blk.0.attn_q'), 'Q6_K')
+
+        mixed = plan('moe-mixed')
+        self.assertEqual(kind(mixed, 'ffn_gate_inp_shexp'), 'Q8_0')
+        self.assertEqual(kind(mixed, 'ssm_beta_alpha'), 'F32')
+        self.assertEqual(kind(plan('normal'), 'ffn_gate_inp_shexp'), 'Q8_0')
 
     def test_moe_mixed_keeps_both_ends_higher_with_fused_narrow_experts(self):
         namespace = load_policy()

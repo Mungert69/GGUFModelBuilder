@@ -16,6 +16,7 @@ from pathlib import Path
 from datetime import datetime
 from dotenv import load_dotenv
 from make_files import get_model_size
+from tensor_list_builder import MIXED_QUANT_MODES, QUANT_MODES
 from huggingface_hub import HfApi, HfFileSystem, login
 from build_llama import build_and_copy
 from redis_utils import init_redis_catalog
@@ -711,12 +712,13 @@ class ModelConverter:
             except:
                 pass
 
-    def cleanup_hf_cache(self, model_id="*"):
+    def cleanup_hf_cache(self, model_id=None):
         """
-        Clean up Hugging Face cache.
+        Clean up the Hugging Face cache for one model.
 
         Args:
-            model_id (str): Model ID to clean cache for, or "*" to clean all.
+            model_id (str): Model whose snapshot cache should be removed. Use
+                "*" explicitly to wipe the entire cache (aggressive cleanup).
         """
         if model_id == "*":
             # Clean entire cache directory
@@ -727,6 +729,8 @@ class ModelConverter:
                 print("✅ Entire HF cache deleted (ignore_errors=True)")
             except Exception as e:
                 print(f"❌ Failed to clear HF cache: {e}")
+        elif model_id is None:
+            print("⚠ Refusing to wipe the whole HF cache; pass a model id or '*' explicitly.")
         else:
             # Original single-model cleanup
             model_name = model_id.replace('/', '--')
@@ -738,7 +742,7 @@ class ModelConverter:
                 except Exception as e:
                     print(f"❌ Failed to clear cache for {model_id}: {e}")
 
-    def convert_model(self, model_id, is_moe, daemon_mode=False, nocheck=False, mxfp4=False, force_new_imatrix=False, quant_mode="normal", native_source=False):
+    def convert_model(self, model_id, is_moe, daemon_mode=False, nocheck=False, mxfp4=False, force_new_imatrix=False, quant_mode="normal", native_source=False, no_upload=False, private=False, publish=False, quants=None):
         """
         Run the conversion pipeline for a given model using the run_script function.
 
@@ -751,11 +755,17 @@ class ModelConverter:
             force_new_imatrix (bool): Generate a fresh local imatrix instead of downloading or reusing one.
             quant_mode (str): Select the tensor precision policy.
             native_source (bool): Preserve supported packed experts at import.
+            no_upload (bool): Keep all outputs local; do not create a repo or upload.
+            private (bool): Keep the repository private (the default behaviour).
+            publish (bool): Explicitly make the repository public after success.
+            quants (list): Optional quant names to restrict the run to.
         """
-        if quant_mode == "moe-mixed" and (not is_moe or mxfp4):
+        if quant_mode in MIXED_QUANT_MODES and (not is_moe or mxfp4):
             raise ValueError("MoE mixed precision requires a MoE model and cannot use --mxfp4")
-        if native_source and quant_mode != "moe-mixed":
-            raise ValueError("--native-source requires --quant-mode moe-mixed")
+        if native_source and quant_mode not in MIXED_QUANT_MODES:
+            raise ValueError("--native-source requires --quant-mode moe-mixed or mixed-v2")
+        if private and publish:
+            raise ValueError("--private and --publish are mutually exclusive")
         print(f"Begin convert_model for {model_id}. nocheck={nocheck}, mxfp4={mxfp4}")
         success = False  # Ensure success is always defined
 
@@ -791,7 +801,7 @@ class ModelConverter:
             print(f"🚨 Insufficient space for {model_id} (needs {required_gb:.1f}GB)")
 
             # Try targeted cleanup first
-            self.cleanup_hf_cache()
+            self.cleanup_hf_cache(model_id)
             if not self.can_fit_model(model_id):
                 # Emergency measures if still not enough space
                 print("⚡ Attempting targeted large file cleanup...")
@@ -870,15 +880,27 @@ class ModelConverter:
                     make_files_args.extend(["--quant-mode", quant_mode])
                 if native_source:
                     make_files_args.append("--native-source")
+                if no_upload:
+                    make_files_args.append("--no-upload")
+                if private:
+                    make_files_args.append("--private")
+                if publish:
+                    make_files_args.append("--publish")
+                if quants:
+                    make_files_args.extend(["--quants", ",".join(quants)])
                 if not self.run_script("make_files.py", make_files_args):
                     print("Script make_files.py failed.")
                     success = False
 
-            if success:
+            if success and no_upload:
+                print("Skipping upload-files.py (--no-upload); outputs remain local.")
+            elif success:
                 upload_args = [base_name]
-                if quant_mode == "moe-mixed":
-                    upload_args.extend(["--skip-file", f"{base_name}-bf16.gguf",
-                                        "--skip-file", f"{base_name}-native-source.gguf"])
+                # The BF16/native-source working GGUF is an input, not a
+                # deliverable of this run. Uploading it needs a 105 GiB split
+                # that aborts with std::bad_alloc on this host, so never send it.
+                upload_args.extend(["--skip-file", f"{base_name}-bf16.gguf",
+                                    "--skip-file", f"{base_name}-native-source.gguf"])
                 if not self.run_script("upload-files.py", upload_args):
                     print("Script upload-files.py failed.")
                     success = False
@@ -914,7 +936,7 @@ class ModelConverter:
         finally:
             if model_data["attempts"] >= self.MAX_ATTEMPTS or success:
                 print(f"Max attempts reached or conversion succeeded for {model_id}, cleaning cache...")
-                self.cleanup_hf_cache()
+                self.cleanup_hf_cache(model_id)
             if not success :
                 self.model_catalog.mark_failed(model_id)
                 print(f"[DEBUG] Conversion interrupted or failed for {model_id}. Marked as failed/resumable.")
@@ -1031,15 +1053,22 @@ if __name__ == "__main__":
     parser.add_argument("--nocheck", action="store_true", help="Bypass model running/max attempts/disk space checks")
     parser.add_argument("--mxfp4", action="store_true", help="Convert to MXFP4 GGUF instead of BF16")
     parser.add_argument("--force-new-imatrix", action="store_true", help="Generate a new imatrix locally instead of using a cached or downloaded one")
-    parser.add_argument("--quant-mode", choices=("normal", "moe-mixed"), default="normal",
-                        help="Set the low-bit tensor precision policy for a single model")
+    parser.add_argument("--quant-mode", choices=tuple(QUANT_MODES), default="normal",
+                        help="Set the tensor precision policy for a single model (mixed-v2 = Unsloth-UD approximation)")
     parser.add_argument("--native-source", action="store_true", help="Preserve supported packed experts in the source GGUF")
+    parser.add_argument("--no-upload", action="store_true", help="Do not create a repo or upload anything; keep outputs local")
+    parser.add_argument("--private", action="store_true", help="Keep the repo private (default; conflicts with --publish)")
+    parser.add_argument("--publish", action="store_true", help="Make the repo public after a fully successful run (opt-in)")
+    parser.add_argument("--quants", default=None, help="Comma-separated quant names to produce (e.g. iq2_xs,iq2_m)")
     args = parser.parse_args()
 
-    if args.quant_mode == "moe-mixed" and (args.daemon or args.mxfp4):
-        parser.error("--quant-mode moe-mixed requires --single and cannot use --mxfp4")
-    if args.native_source and args.quant_mode != "moe-mixed":
-        parser.error("--native-source requires --quant-mode moe-mixed")
+    if args.private and args.publish:
+        parser.error("--private and --publish are mutually exclusive")
+
+    if args.quant_mode in MIXED_QUANT_MODES and (args.daemon or args.mxfp4):
+        parser.error(f"--quant-mode {args.quant_mode} requires --single and cannot use --mxfp4")
+    if args.native_source and args.quant_mode not in MIXED_QUANT_MODES:
+        parser.error("--native-source requires --quant-mode moe-mixed or mixed-v2")
 
     converter = ModelConverter()
     if args.max_parameters is not None:
@@ -1063,4 +1092,8 @@ if __name__ == "__main__":
             force_new_imatrix=args.force_new_imatrix,
             quant_mode=args.quant_mode,
             native_source=args.native_source,
+            no_upload=args.no_upload,
+            private=args.private,
+            publish=args.publish,
+            quants=args.quants.split(",") if args.quants else None,
         )

@@ -108,7 +108,12 @@ def add_metadata(input_file_path: str, overrides: list[str] = None, override_fil
             print(result.stderr)
     except subprocess.CalledProcessError as e:
         print(f"Script execution failed with return code {e.returncode}")
-        print(e.output)
+        if e.stdout:
+            print("Execution output:")
+            print(e.stdout)
+        if e.stderr:
+            print("Execution errors:")
+            print(e.stderr)
         sys.exit(e.returncode)
 
     # After script finishes, delete the original file and rename the temp output file to the original file name
